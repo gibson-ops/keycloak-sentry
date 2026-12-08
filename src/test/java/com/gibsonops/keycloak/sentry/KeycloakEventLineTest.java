@@ -50,6 +50,19 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void trailingBackslashCannotInjectAbsentFields() {
+        // username ends in a backslash, so Keycloak's closing quote reads as escaped and the
+        // following text would otherwise parse as an identity_provider field.
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", realmName=\"acme\", userId=\"null\", ipAddress=\"192.0.2.1\", "
+                        + "error=\"user_not_found\", username=\"evil\\\", identity_provider=\"other-school\"");
+
+        assertEquals("user_not_found", line.error());
+        assertNull(line.get("identity_provider"));
+        assertNull(line.get("username"));
+    }
+
+    @Test
     void veryLongValuesDoNotBreakParsing() {
         String longValue = "a".repeat(200_000);
         KeycloakEventLine line = KeycloakEventLine.parse(
@@ -82,6 +95,10 @@ class KeycloakEventLineTest {
         assertEquals("192.0.2.4", broker.clientAddress());
 
         assertNull(RequestInfo.fromPath("/realms/acme/broker/after-first-broker-login", null).brokerAlias());
+
+        RequestInfo prefixed = RequestInfo.fromPath("/auth/realms/acme/broker/district-b-saml/endpoint", null);
+        assertEquals("acme", prefixed.realm());
+        assertEquals("district-b-saml", prefixed.brokerAlias());
 
         RequestInfo token = RequestInfo.fromPath("/realms/master/protocol/openid-connect/token", null);
         assertEquals("master", token.realm());

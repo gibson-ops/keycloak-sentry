@@ -10,6 +10,7 @@ import java.util.function.LongSupplier;
  * <p>A credential-stuffing run or a flood of unauthenticated bad requests would otherwise
  * send one event per request, burning the Sentry quota and drowning real problems. Fixed
  * one-minute windows; the key map is cleared each window so it can't grow without bound.
+ * There is also an overall ceiling per minute across all issues.
  */
 final class RateLimiter {
 
@@ -17,6 +18,8 @@ final class RateLimiter {
     static final int MAX_KEYS = 2000;
 
     private final int perKeyPerMinute;
+    private final int totalPerMinute;
+    private final AtomicInteger total = new AtomicInteger();
     private final LongSupplier clockMillis;
     private final ConcurrentHashMap<String, AtomicInteger> counts = new ConcurrentHashMap<>();
     private volatile long window = -1;
@@ -27,6 +30,8 @@ final class RateLimiter {
      */
     RateLimiter(int perKeyPerMinute, LongSupplier clockMillis) {
         this.perKeyPerMinute = perKeyPerMinute;
+        // Overall ceiling across all issues: ten issues' worth, at least 100.
+        this.totalPerMinute = Math.max(100, perKeyPerMinute * 10);
         this.clockMillis = clockMillis;
     }
 
@@ -45,6 +50,7 @@ final class RateLimiter {
             synchronized (this) {
                 if (current != window) {
                     counts.clear();
+                    total.set(0);
                     window = current;
                 }
             }
@@ -52,6 +58,9 @@ final class RateLimiter {
         if (counts.size() >= MAX_KEYS && !counts.containsKey(key)) {
             return false;
         }
-        return counts.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() <= perKeyPerMinute;
+        if (counts.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > perKeyPerMinute) {
+            return false;
+        }
+        return total.incrementAndGet() <= totalPerMinute;
     }
 }

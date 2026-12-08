@@ -90,6 +90,11 @@ class SentryEventBuilderTest {
     }
 
     @Test
+    void emailShapedPasswordIsNotTreatedAsAnEmail() {
+        assertTrue(SentryEventBuilder.safeUsername("Pa55@word.1", null).startsWith("unresolved:"));
+    }
+
+    @Test
     void resolvedUsernameIsKeptEvenWhenNotAnEmail() {
         assertEquals("jdoe", SentryEventBuilder.safeUsername("jdoe", "user-id-1"));
     }
@@ -181,7 +186,34 @@ class SentryEventBuilderTest {
 
         assertNotNull(event.getThrowable());
         assertNull(event.getFingerprints());
-        assertEquals("exception|org.keycloak.services|java.lang.IllegalStateException", SentryEventBuilder.groupingKey(event));
+    }
+
+    @Test
+    void fingerprintsCarryNoSecrets() {
+        SentryEvent event = defaults().build(Level.WARNING, "org.keycloak.x", null,
+                "Invalid proxy credentials: password=hunter2 token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig",
+                null, RequestInfo.NONE);
+
+        String fingerprint = String.join("|", event.getFingerprints());
+        assertFalse(fingerprint.contains("hunter2"), fingerprint);
+        assertFalse(fingerprint.contains("eyJhbGciOiJIUzI1NiJ9"), fingerprint);
+    }
+
+    @Test
+    void rateLimitIsCheckedBeforeAssembly() {
+        SentryReporterConfig config = SentryReporterConfig.fromEnv(Map.of("SENTRY_DSN", "x"));
+        SentryEventBuilder limited = new SentryEventBuilder(config, new RateLimiter(1, () -> 0L));
+
+        assertNotNull(limited.build(Level.WARNING, EVENTS, null, USER_NOT_FOUND_EVENT, null, RequestInfo.NONE));
+        assertNull(limited.build(Level.WARNING, EVENTS, null, USER_NOT_FOUND_EVENT, null, RequestInfo.NONE));
+        assertNotNull(limited.build(Level.WARNING, EVENTS, null, IDP_LINKED_EVENT, null, RequestInfo.NONE));
+    }
+
+    @Test
+    void unresolvedUsernameHashIsStableWithinAProcessButNotTheRawValue() {
+        String a = SentryEventBuilder.safeUsername("weak123", null);
+        assertEquals(a, SentryEventBuilder.safeUsername("weak123", null));
+        assertFalse(a.contains("weak123"));
     }
 
     @Test

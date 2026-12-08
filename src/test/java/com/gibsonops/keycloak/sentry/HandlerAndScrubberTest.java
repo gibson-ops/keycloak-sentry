@@ -21,7 +21,9 @@ class HandlerAndScrubberTest {
     private static List<SentryEvent> capture(Map<String, String> env, java.util.function.Consumer<org.jboss.logmanager.Logger> logs) {
         List<SentryEvent> events = new ArrayList<>();
         SentryReporterConfig config = SentryReporterConfig.fromEnv(env);
-        SentryLogHandler handler = new SentryLogHandler(new SentryEventBuilder(config), config, events::add);
+        SentryEventBuilder builder = new SentryEventBuilder(config,
+                new RateLimiter(config.maxEventsPerMinute(), System::currentTimeMillis));
+        SentryLogHandler handler = new SentryLogHandler(builder, config, events::add);
         LogContext context = LogContext.create();
         org.jboss.logmanager.Logger root = context.getLogger("");
         root.addHandler(handler);
@@ -80,6 +82,45 @@ class HandlerAndScrubberTest {
         assertFalse(scrubbed.contains("abc.def-123"), scrubbed);
         assertFalse(scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"), scrubbed);
         assertTrue(scrubbed.contains("https://kc.example.org/realms/acme/login-actions/action-token"), scrubbed);
+    }
+
+    @Test
+    void scrubberCatchesOtherSecretShapes() {
+        String[] leaks = {
+            "GET /realms/s/protocol/openid-connect/auth?client_id=a&redirect_uri=https%3A%2F%2Fapp%2Fcb%3Fcode%3Dabc123",
+            "subject_token=ya29-abc123 code_verifier=abc123 session_code=abc123",
+            "{\"clientSecret\":\"abc123\",\"bindCredential\":\"abc123\"}",
+            "{\"type\":\"password\",\"value\":\"abc123\"}",
+            "otp=abc123&totp=abc123",
+        };
+        for (String leak : leaks) {
+            String scrubbed = Scrubber.scrub(leak);
+            assertFalse(scrubbed.contains("abc123"), leak + " -> " + scrubbed);
+        }
+    }
+
+    @Test
+    void eventTitlesAreNotMistakenForSecrets() {
+        assertEquals("CODE_TO_TOKEN_ERROR: invalid_code", Scrubber.scrub("CODE_TO_TOKEN_ERROR: invalid_code"));
+        assertEquals("REFRESH_TOKEN_ERROR: invalid_token", Scrubber.scrub("REFRESH_TOKEN_ERROR: invalid_token"));
+    }
+
+    @Test
+    void longWordsScrubQuickly() {
+        String word = "x".repeat(8000) + "=value";
+        long start = System.nanoTime();
+        Scrubber.scrub(word);
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(millis < 50, "scrub took " + millis + " ms");
+    }
+
+    @Test
+    void repeatedUrlsScrubInLinearTime() {
+        String attack = "http://h/" + "http://".repeat(1200);
+        long start = System.nanoTime();
+        Scrubber.scrub(attack);
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(millis < 50, "scrub took " + millis + " ms");
     }
 
     @Test

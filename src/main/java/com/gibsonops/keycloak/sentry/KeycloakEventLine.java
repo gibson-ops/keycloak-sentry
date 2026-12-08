@@ -39,6 +39,10 @@ public final class KeycloakEventLine {
     private static final Pattern PAIR =
             Pattern.compile("(\\w+)=(?:\"((?:[^\"\\\\]++|\\\\.)*+)\"|([^,\\s]++))");
 
+    // An escaped quote followed by ", key=" inside a value means a trailing backslash in an
+    // earlier value swallowed the closing quote: everything after it is unreliable.
+    private static final Pattern DESYNC = Pattern.compile("\\\\\", \\w++=");
+
     private final Map<String, String> fields;
     private final boolean admin;
 
@@ -61,6 +65,9 @@ public final class KeycloakEventLine {
         Map<String, String> raw = new LinkedHashMap<>();
         Matcher m = PAIR.matcher(line);
         while (m.find()) {
+            if (m.group(2) != null && DESYNC.matcher(m.group(2)).find()) {
+                break;
+            }
             String value = m.group(2) != null ? m.group(2).replace("\\\"", "\"") : m.group(3);
             // First occurrence wins, even "null", so later (caller-influenced) text can't override it.
             raw.putIfAbsent(m.group(1), value);

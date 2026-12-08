@@ -3,6 +3,8 @@ package com.gibsonops.keycloak.sentry;
 import io.sentry.Sentry;
 import io.sentry.SentryEvent;
 import io.sentry.protocol.SentryException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -96,7 +98,8 @@ public class SentryReporterProviderFactory implements EventListenerProviderFacto
                 options.addInAppInclude("org.keycloak");
                 options.setBeforeSend((event, hint) -> scrub(event));
             }, true);
-            handler = new SentryLogHandler(new SentryEventBuilder(config), config, Sentry::captureEvent);
+            RateLimiter limiter = new RateLimiter(config.maxEventsPerMinute(), System::currentTimeMillis);
+            handler = new SentryLogHandler(new SentryEventBuilder(config, limiter), config, Sentry::captureEvent);
             Logger.getLogger("").addHandler(handler);
             if (!Logger.getLogger(KeycloakEventLine.EVENTS_LOGGER).isLoggable(Level.WARNING)) {
                 LOG.warn("Sentry reporter: the org.keycloak.events logger is below WARN, so failed logins won't be reported");
@@ -127,13 +130,21 @@ public class SentryReporterProviderFactory implements EventListenerProviderFacto
             if (extras != null) {
                 for (Map.Entry<String, Object> extra : extras.entrySet()) {
                     if (extra.getValue() instanceof String s) {
-                        extra.setValue(Scrubber.scrub(s));
+                        extra.setValue(Scrubber.scrub(s, Scrubber.MAX_SHORT_LENGTH));
                     }
                 }
             }
             Map<String, String> tags = event.getTags();
             if (tags != null) {
-                tags.replaceAll((k, v) -> Scrubber.scrub(v));
+                tags.replaceAll((k, v) -> Scrubber.scrub(v, Scrubber.MAX_SHORT_LENGTH));
+            }
+            List<String> fingerprints = event.getFingerprints();
+            if (fingerprints != null) {
+                List<String> clean = new ArrayList<>(fingerprints.size());
+                for (String part : fingerprints) {
+                    clean.add(Scrubber.scrub(part, Scrubber.MAX_SHORT_LENGTH));
+                }
+                event.setFingerprints(clean);
             }
             return event;
         } catch (Throwable t) {

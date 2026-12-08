@@ -5,14 +5,15 @@ import io.sentry.SentryLevel;
 import io.sentry.protocol.Message;
 import io.sentry.protocol.User;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Turns one Keycloak log record into a Sentry event, or decides to drop it.
@@ -31,7 +32,12 @@ import java.util.regex.Pattern;
  * {@link #EVENT_FIELDS}); session IDs, codes, token IDs, names and free-text details are
  * not. {@code redirect_uri} loses its query string. A username that didn't resolve to an
  * account (e.g. {@code user_not_found}) is sent only if it looks like an email address;
- * otherwise it may be a password typed into the wrong box, so only a short hash is sent.
+ * otherwise it may be a password typed into the wrong box, so only a short keyed hash is
+ * sent (HMAC with a random key generated at startup and never stored, so it can't be
+ * reversed by guessing; the same value hashes the same way until Keycloak restarts).
+ *
+ * <p>The rate limit is checked before any scrubbing or event assembly, so a flood of
+ * failures costs little more than parsing.
  */
 public final class SentryEventBuilder {
 
@@ -45,7 +51,9 @@ public final class SentryEventBuilder {
     static final int MAX_PATTERN_INPUT = 2000;
 
     private static final Pattern EMAIL =
-            Pattern.compile("^[^@\\s]{1,64}@[A-Za-z0-9-]{1,63}+(?:\\.[A-Za-z0-9-]{1,63}+){1,10}+$");
+            // Labels can't contain dots, so this backtracks only linearly. Letters-only TLD, so
+            // "Pa55@word.1" (a password, not an address) doesn't pass.
+            Pattern.compile("^[^@\\s]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63}){0,9}\\.[A-Za-z]{2,63}$");
 
     // Normalizers for the fallback fingerprint, most specific first.
     private static final Pattern NORM_URL = Pattern.compile("https?://\\S++");
@@ -55,10 +63,24 @@ public final class SentryEventBuilder {
     private static final Pattern NORM_HEX = Pattern.compile("(?i)\\b[0-9a-f]{16,}+\\b");
     private static final Pattern NORM_NUMBER = Pattern.compile("\\b\\d++\\b");
 
-    private final SentryReporterConfig config;
+    /** Per-process key for hashing unresolved usernames. Never stored or sent. */
+    private static final byte[] HASH_KEY = randomKey();
 
+    private final SentryReporterConfig config;
+    private final RateLimiter rateLimiter;
+
+    /** Builder without a rate limit (tests). */
     public SentryEventBuilder(SentryReporterConfig config) {
+        this(config, null);
+    }
+
+    /**
+     * @param config reporter settings
+     * @param rateLimiter per-issue limit checked before events are assembled, or null for none
+     */
+    public SentryEventBuilder(SentryReporterConfig config, RateLimiter rateLimiter) {
         this.config = config;
+        this.rateLimiter = rateLimiter;
     }
 
     /**
@@ -127,6 +149,22 @@ public final class SentryEventBuilder {
             return null;
         }
 
+        // Group key first, so a rate-limited record costs no scrubbing or assembly.
+        String fingerprintBasis = null;
+        String key;
+        if (line != null) {
+            key = "keycloak-event|" + line.type() + "|" + line.error();
+        } else if (thrown != null) {
+            key = "exception|" + logger + "|" + thrown.getClass().getName();
+        } else {
+            String basis = template == null ? String.valueOf(message) : template;
+            fingerprintBasis = normalize(Scrubber.scrub(basis, Scrubber.MAX_SHORT_LENGTH));
+            key = "keycloak-log|" + logger + "|" + fingerprintBasis;
+        }
+        if (rateLimiter != null && !rateLimiter.tryAcquire(key)) {
+            return null;
+        }
+
         SentryEvent event = new SentryEvent(thrown);
         event.setLevel(toSentryLevel(level));
         event.setLogger(logger);
@@ -141,26 +179,11 @@ public final class SentryEventBuilder {
             applyEventLine(event, line, req);
         } else {
             event.setMessage(message(Scrubber.scrub(message)));
-            if (thrown == null) {
-                String basis = template == null ? String.valueOf(message) : template;
-                event.setFingerprints(List.of("keycloak-log", logger, normalize(basis)));
+            if (fingerprintBasis != null) {
+                event.setFingerprints(List.of("keycloak-log", logger, fingerprintBasis));
             }
         }
         return event;
-    }
-
-    /**
-     * Key the rate limiter counts against: the fingerprint, or the logger and exception type.
-     *
-     * @param event a built event
-     * @return the grouping key
-     */
-    static String groupingKey(SentryEvent event) {
-        if (event.getFingerprints() != null && !event.getFingerprints().isEmpty()) {
-            return String.join("|", event.getFingerprints());
-        }
-        Throwable t = event.getThrowable();
-        return "exception|" + event.getLogger() + "|" + (t == null ? "" : t.getClass().getName());
     }
 
     private void applyEventLine(SentryEvent event, KeycloakEventLine line, RequestInfo request) {
@@ -200,7 +223,7 @@ public final class SentryEventBuilder {
             if ("redirect_uri".equals(key)) {
                 value = Scrubber.stripQuery(value);
             }
-            event.setExtra("kc." + key, Scrubber.scrub(value));
+            event.setExtra("kc." + key, Scrubber.scrub(value, Scrubber.MAX_SHORT_LENGTH));
         }
     }
 
@@ -240,11 +263,20 @@ public final class SentryEventBuilder {
         return SentryLevel.INFO;
     }
 
+    /** 32 random bytes; nextBytes never blocks on entropy, unlike generateSeed. */
+    private static byte[] randomKey() {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        return key;
+    }
+
     private static String shortHash(String value) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(HASH_KEY, "HmacSHA256"));
+            byte[] digest = mac.doFinal(value.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest, 0, 6);
-        } catch (NoSuchAlgorithmException e) {
+        } catch (Exception e) {
             return "?";
         }
     }
@@ -257,7 +289,7 @@ public final class SentryEventBuilder {
 
     private static void setTagIfPresent(SentryEvent event, String key, String value) {
         if (value != null && !value.isBlank()) {
-            String clean = Scrubber.scrub(value);
+            String clean = Scrubber.scrub(value, Scrubber.MAX_SHORT_LENGTH);
             // Sentry caps tag values at 200 characters.
             event.setTag(key, clean.length() > 200 ? clean.substring(0, 200) : clean);
         }

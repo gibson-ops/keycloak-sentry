@@ -28,7 +28,8 @@ public record RequestInfo(String path, String realm, String brokerAlias, String 
 
     static final RequestInfo NONE = new RequestInfo(null, null, null, null);
 
-    private static final Pattern REALM_PATH = Pattern.compile("^/realms/([^/]+)(?:/broker/([^/]+))?");
+    // Not anchored at the start: Keycloak may run under a relative path such as /auth.
+    private static final Pattern REALM_PATH = Pattern.compile("(?:^|/)realms/([^/]+)(?:/broker/([^/]+))?");
 
     /** Path segments after {@code /broker/} that are Keycloak endpoints, not provider aliases. */
     private static final Set<String> BROKER_ENDPOINTS = Set.of("after-first-broker-login", "after-post-broker-login");

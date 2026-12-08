@@ -18,7 +18,9 @@ The extension attaches a handler to Keycloak's logging at startup. Every record 
 | Other warnings and errors | The log message | Logger and message template, with IDs, numbers, emails and URLs normalized so values in the message don't split the issue |
 
 Each issue sends at most `KC_SENTRY_MAX_EVENTS_PER_MINUTE` events per minute (default 10),
-so a credential-stuffing run or a flood of bad requests can't burn the Sentry quota.
+and all issues together at most ten times that (at least 100), so a credential-stuffing run
+or a flood of bad requests can't burn the Sentry quota. The limit is checked before an event
+is assembled, so a rate-limited record costs little.
 
 Each event is tagged with what's needed to triage it:
 
@@ -37,26 +39,36 @@ about a second for Sentry. Without `SENTRY_DSN` the extension does nothing.
 ## Data sent
 
 Keycloak's event log lines carry more than is needed, some of it sensitive, so only an
-allowlist is sent:
+allowlist of event fields is sent:
 
 - **Sent:** event type, error, realm name, client ID, user ID, IP address, identity provider,
   auth method/type, grant type, and `redirect_uri` with its query string and fragment removed.
-- **Never sent:** session IDs, authorization-session IDs, code and token IDs, names and
-  emails from registration or profile events, free-text reasons, and the raw log line.
-- **Usernames:** for a resolved account the username is sent. For a failed login that didn't
-  resolve to an account (e.g. `user_not_found`), the typed username is sent only if it looks
-  like an email address. Otherwise it's sent as a short hash (`unresolved:…`), because people
-  sometimes type their password into the username field.
-- **Everything else** (messages, exception values, tags, extras) passes through a scrubber
-  before sending: URL query strings and fragments are removed, and JWTs, `Bearer`/`Basic`
-  credentials and values of keys such as `password`, `client_secret`, `code`, `access_token`
-  and `SAMLResponse` are redacted. If scrubbing fails, the event is dropped.
+- **Not sent as fields:** session IDs, authorization-session IDs, code and token IDs, names
+  from registration or profile events, free-text reasons, and the raw log line.
+- **Usernames** go in Sentry's user field:
+  - For a resolved account, the username is sent.
+  - For a failed login that didn't resolve to an account (e.g. `user_not_found`), the
+    typed username is sent only if it looks like an email address. That includes the email
+    someone typed on a failed registration.
+  - Anything else becomes `unresolved:<hash>`, because people sometimes type their password
+    into the username field. The hash is an HMAC with a random key that is generated at
+    startup and never stored, so it can't be reversed by guessing; the same value gets the
+    same hash only until Keycloak restarts.
+- **Scrubbing:** messages, exception values, tags, extras and grouping keys pass through a
+  scrubber before sending, and the event is dropped if scrubbing fails. The scrubber:
+  - removes query strings and fragments from URLs and paths, after decoding `%3D`-style escapes;
+  - redacts JWTs and `Bearer`/`Basic` credentials;
+  - redacts values whose key name contains `secret`, `password`, `token`, `credential`, `code`,
+    `otp`, `key`, `assertion` or `cookie` (so `clientSecret`, `subject_token` and
+    `code_verifier` are caught), plus `"value"` in credential JSON.
+- **Limits:** the scrubber can't recognize an opaque token in free text that has no key name
+  beside it. Generic Keycloak warnings can also mention IDs, including session IDs, in their
+  text. Treat the Sentry project as holding personal data: restrict access, choose the data
+  region and retention deliberately, and keep Sentry's server-side scrubbing on as an extra layer.
 - **Sentry SDK defaults:** implicit PII collection, server-name lookup, the module list,
   thread dumps and the uncaught-exception handler are all off.
 
-Sending usernames, user IDs and IPs to Sentry is intended: it's how you see who couldn't sign
-in. Treat the Sentry project as holding personal data: restrict access, choose the data region
-and retention deliberately, and keep Sentry's server-side scrubbing on as an extra layer.
+Sending usernames, user IDs and IPs to Sentry is intended: it's how you see who couldn't sign in.
 
 ## Configuration
 

@@ -15,16 +15,15 @@ import org.jboss.logmanager.ExtLogRecord;
  * original record, so {@code getMessage()} is still the template.
  *
  * <p>Order of work, cheapest first: level and logger checks, then the thread check, then
- * formatting and request lookup, then the rate limit. Sending is asynchronous (the Sentry
- * SDK queues events on its own thread), and any failure here is swallowed: reporting must
- * never break Keycloak.
+ * formatting and request lookup; the builder checks the rate limit before assembling the
+ * event. Sending is asynchronous (the Sentry SDK queues events on its own thread), and any
+ * failure here is swallowed: reporting must never break Keycloak.
  */
 final class SentryLogHandler extends ExtHandler {
 
     private static final ThreadLocal<Boolean> PUBLISHING = ThreadLocal.withInitial(() -> false);
 
     private final SentryEventBuilder builder;
-    private final RateLimiter rateLimiter;
     private final Consumer<SentryEvent> sink;
 
     /**
@@ -34,7 +33,6 @@ final class SentryLogHandler extends ExtHandler {
      */
     SentryLogHandler(SentryEventBuilder builder, SentryReporterConfig config, Consumer<SentryEvent> sink) {
         this.builder = builder;
-        this.rateLimiter = new RateLimiter(config.maxEventsPerMinute(), System::currentTimeMillis);
         this.sink = sink;
         setLevel(config.minLevel());
     }
@@ -61,7 +59,7 @@ final class SentryLogHandler extends ExtHandler {
                     formattedMessage(record),
                     record.getThrown(),
                     RequestInfo.current());
-            if (event != null && rateLimiter.tryAcquire(SentryEventBuilder.groupingKey(event))) {
+            if (event != null) {
                 event.setTag("thread", thread);
                 sink.accept(event);
             }

@@ -15,28 +15,47 @@ import java.util.regex.Pattern;
  *       are redacted.</li>
  * </ul>
  *
- * <p>This is a safety net applied to every message, exception value, tag and extra. The
- * event builder also uses an allowlist, so most sensitive fields never get this far.
+ * <p>This is a safety net applied to every message, exception value, tag, extra and
+ * fingerprint. The event builder also uses an allowlist, so most sensitive fields never get
+ * this far. It can't recognize an opaque token in free text that has no key name beside it.
  */
 final class Scrubber {
 
     static final String REDACTED = "[redacted]";
 
-    /** Inputs longer than this are truncated before scrubbing. */
+    /** Messages longer than this are truncated before scrubbing. */
     static final int MAX_LENGTH = 8192;
 
-    private static final Pattern URL_QUERY = Pattern.compile("(https?://[^\\s\"'<>?#]*+)[?#][^\\s\"'<>]*+");
+    /** Tags, extras and fingerprints longer than this are truncated before scrubbing. */
+    static final int MAX_SHORT_LENGTH = 1024;
+
+    // The lookbehind keeps a match from starting inside another URL, which would make
+    // repeated "http://" runs cost quadratic time.
+    // Absolute URLs and bare paths ("/realms/x/auth?…") both lose their query and fragment.
+    private static final Pattern URL_QUERY =
+            Pattern.compile("(?<![\\w/:.])((?:https?://|/)[^\\s\"'<>?#]*+)[?#][^\\s\"'<>]*+");
 
     private static final Pattern JWT =
             Pattern.compile("eyJ[A-Za-z0-9_-]{5,}+\\.[A-Za-z0-9_-]{5,}+\\.[A-Za-z0-9_-]*+");
 
-    private static final String SECRET_KEYS =
-            "access_token|refresh_token|id_token|token|code|key|client_secret|secret|password|passwd"
-                    + "|SAMLResponse|SAMLRequest|session_state|assertion|authorization";
+    // Any key name containing one of these, case-insensitively: client_secret, clientSecret,
+    // subject_token, code_verifier, bindCredential, totp, SAMLResponse, …
+    private static final String SECRET_WORDS =
+            "secret|password|passwd|pwd|token|credential|assertion|code|otp|key|samlresponse|samlrequest"
+                    + "|session_state|authorization|cookie";
 
-    // key=value (query or log style) and "key":"value" (JSON style).
+    // key=value (query or log style) and "key":"value" (JSON style). Key-name parts are
+    // bounded so long words can't make matching slow. All-caps names followed by a colon are
+    // Keycloak event types ("CODE_TO_TOKEN_ERROR: invalid_code"), not credentials.
     private static final Pattern SECRET_PAIR = Pattern.compile(
-            "(?i)(\\b(?:" + SECRET_KEYS + ")\\b\"?\\s*[=:]\\s*\"?)([^\\s\"&,;}]++)");
+            "(?i)((?<![\\w-])(?!(?-i:[A-Z][A-Z0-9_]++)\\s*:)[\\w-]{0,40}?(?:" + SECRET_WORDS
+                    + ")[\\w-]{0,40}+\"?\\s*[=:]\\s*\"?)([^\\s\"&,;}]++)");
+
+    // Keycloak credential representations: {"type":"password","value":"…"}.
+    private static final Pattern JSON_VALUE = Pattern.compile("(\"value\"\\s*:\\s*\")[^\"]*+(\")");
+
+    // Percent-encoded separators, decoded first so "code%3Dabc" is caught like "code=abc".
+    private static final Pattern ENCODED = Pattern.compile("%(3[dDfF]|26|2[fF]|3[aA])");
 
     private static final Pattern BEARER = Pattern.compile("(?i)\\b(bearer|basic)\\s++[A-Za-z0-9._~+/=-]++");
 
@@ -50,14 +69,33 @@ final class Scrubber {
      * @return the cleaned text, or null when the input was null
      */
     static String scrub(String text) {
+        return scrub(text, MAX_LENGTH);
+    }
+
+    /**
+     * Scrubs one piece of text, truncating it first.
+     *
+     * @param text text to clean, may be null
+     * @param maxLength characters kept before scrubbing
+     * @return the cleaned text, or null when the input was null
+     */
+    static String scrub(String text, int maxLength) {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        String s = text.length() > MAX_LENGTH ? text.substring(0, MAX_LENGTH) + "…" : text;
+        String s = text.length() > maxLength ? text.substring(0, maxLength) + "…" : text;
+        s = ENCODED.matcher(s).replaceAll(m -> switch (m.group(1).toLowerCase()) {
+            case "3d" -> "=";
+            case "3f" -> "?";
+            case "26" -> "&";
+            case "2f" -> "/";
+            default -> ":";
+        });
         s = URL_QUERY.matcher(s).replaceAll("$1");
         s = JWT.matcher(s).replaceAll(REDACTED);
         s = BEARER.matcher(s).replaceAll("$1 " + REDACTED);
         s = SECRET_PAIR.matcher(s).replaceAll("$1" + REDACTED);
+        s = JSON_VALUE.matcher(s).replaceAll("$1" + REDACTED + "$2");
         return s;
     }
 

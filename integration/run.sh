@@ -16,19 +16,22 @@ KC=http://$RUN-kc:8080
 cleanup() {
   docker rm -f "$RUN-kc" "$RUN-mock" "$RUN-curl" >/dev/null 2>&1 || true
   docker network rm "$RUN" >/dev/null 2>&1 || true
+  docker rmi "keycloak-sentry-it:$RUN" >/dev/null 2>&1 || true
   rm -rf "$OUT"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; docker logs "$RUN-kc" 2>&1 | tail -40 >&2 || true; exit 1; }
+# Keycloak's log, saved to a file first: `docker logs | grep -q` can fail under pipefail.
+kc_log_has() { docker logs "$RUN-kc" > "$OUT/kc.log" 2>&1; grep -qF "$1" "$OUT/kc.log"; }
 
 docker network create "$RUN" >/dev/null
 docker run -d --name "$RUN-mock" --network "$RUN" -v "$OUT:/out" -v "$PWD/integration/mock_sentry.py:/mock.py:ro" \
   python:3.12-alpine python /mock.py >/dev/null
-docker build -q --build-arg KEYCLOAK_IMAGE="$IMAGE" -f integration/Dockerfile -t keycloak-sentry-it . >/dev/null
+docker build -q --build-arg KEYCLOAK_IMAGE="$IMAGE" -f integration/Dockerfile -t "keycloak-sentry-it:$RUN" . >/dev/null
 docker run -d --name "$RUN-kc" --network "$RUN" \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
   -e SENTRY_DSN="http://publickey@$RUN-mock:9000/1" -e SENTRY_ENVIRONMENT=integration \
-  keycloak-sentry-it start-dev >/dev/null
+  "keycloak-sentry-it:$RUN" start-dev >/dev/null
 docker run -d --name "$RUN-curl" --network "$RUN" curlimages/curl:8.11.1 sleep infinity >/dev/null
 c() { docker exec "$RUN-curl" curl -s "$@"; }
 cf() { docker exec "$RUN-curl" curl -sf "$@" || fail "request failed: curl $*"; }
@@ -40,7 +43,7 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 $ready || fail "Keycloak did not become ready"
-docker logs "$RUN-kc" 2>&1 | grep -q "Sentry reporter on" || fail "reporter did not start"
+kc_log_has "Sentry reporter on" || fail "reporter did not start"
 
 token() { python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])'; }
 ADMIN=$(cf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli \
@@ -68,7 +71,11 @@ c -o /dev/null "$KC/realms/master/protocol/openid-connect/auth?client_id=it-app&
 cf -o /dev/null "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=it-app \
   -d username=admin -d password=admin
 
-docker logs "$RUN-kc" 2>&1 | grep -q "Full scope allowed" || fail "expected Keycloak to log the Full scope allowed warning"
+kc_log_has "Full scope allowed" || fail "expected Keycloak to log the Full scope allowed warning"
+# 6. Sentinel: sent last. Once it arrives, everything triggered before it has arrived too,
+#    so the "never sent" checks below can't pass just because an event was still in flight.
+c -o /dev/null "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=it-app \
+  -d username=sentinel@example.org -d password=wrong
 
 echo "waiting for events..."
 python3 - "$OUT/events.jsonl" <<'PY'
@@ -102,10 +109,13 @@ def checks(events):
         "full-scope warning ignored": "Full scope allowed" not in blob,
     }
 
+def sentinel_arrived(events):
+    return any((e.get("user") or {}).get("username") == "sentinel@example.org" for e in events)
+
 while True:
     events = load()
     result = checks(events)
-    if all(result.values()) or time.time() > deadline:
+    if sentinel_arrived(events) or time.time() > deadline:
         break
     time.sleep(2)
 
@@ -113,6 +123,7 @@ print("--- events received by mock Sentry:")
 for e in events:
     print(f"- [{e.get('level')}] {title(e)} | idp={(e.get('tags') or {}).get('kc.identity_provider')} "
           f"| user={(e.get('user') or {}).get('username')}")
+result["sentinel arrived (all earlier events delivered)"] = sentinel_arrived(events)
 for name, ok in result.items():
     print(("PASS " if ok else "FAIL ") + name)
 sys.exit(0 if all(result.values()) else 1)

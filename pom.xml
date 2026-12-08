@@ -12,6 +12,17 @@
   <name>keycloak-sentry</name>
   <description>Reports Keycloak warnings, errors and failed-login events to Sentry as grouped issues.</description>
 
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
+  </licenses>
+
+  <organization>
+    <name>Gibson Ops LLC</name>
+  </organization>
+
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

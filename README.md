@@ -88,3 +88,9 @@ a real Sentry.
 Keycloak (the LogManager version is in the image's `lib/lib/boot/`). After bumping, run
 both test suites. The parts that touch Keycloak internals are small:
 `KeycloakSessionUtil` (request lookup) and the event-line format.
+
+## License
+
+Copyright 2026 Gibson Ops LLC. Licensed under the [Apache License, Version 2.0](LICENSE):
+free to use, modify and redistribute, including commercially, provided the license and
+copyright notice are kept.

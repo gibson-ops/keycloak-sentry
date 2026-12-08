@@ -46,6 +46,13 @@ public final class KeycloakEventLine {
     // stopping there would hide the event's error.
     private static final Pattern DESYNC = Pattern.compile("\\\\\", \\w++=");
 
+    // Shapes Keycloak's own values take. Text injected through a caller-supplied value always
+    // starts with a backslash (Keycloak escapes the quote that would end the value), so it
+    // never matches these, and any value starting with a backslash is ignored outright.
+    private static final Pattern TYPE_SHAPE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
+    private static final Pattern ERROR_SHAPE = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,99}");
+    private static final Pattern ALIAS_SHAPE = Pattern.compile("[A-Za-z0-9._-]{1,255}");
+
     private final Map<String, String> fields;
     private final boolean admin;
 
@@ -75,9 +82,14 @@ public final class KeycloakEventLine {
             if ("error".equals(m.group(1)) || "resourcePath".equals(m.group(1))) {
                 inDetails = true;
             }
+            String key = m.group(1);
             String value = m.group(2) != null ? m.group(2).replace("\\\"", "\"") : m.group(3);
+            if (value != null && (value.startsWith("\\") || !hasExpectedShape(key, value))) {
+                // Injected or malformed: skip it, so the real field later in the line still counts.
+                continue;
+            }
             // First occurrence wins, even "null", so later (caller-influenced) text can't override it.
-            raw.putIfAbsent(m.group(1), value);
+            raw.putIfAbsent(key, value);
         }
         Map<String, String> fields = new LinkedHashMap<>();
         raw.forEach((k, v) -> {
@@ -92,6 +104,19 @@ public final class KeycloakEventLine {
             return new KeycloakEventLine(fields, true);
         }
         return null;
+    }
+
+    /** Fields Keycloak fills from its own enums and constants must look like them. */
+    private static boolean hasExpectedShape(String key, String value) {
+        if ("null".equals(value)) {
+            return true;
+        }
+        return switch (key) {
+            case "type", "operationType", "resourceType" -> TYPE_SHAPE.matcher(value).matches();
+            case "error" -> ERROR_SHAPE.matcher(value).matches();
+            case "identity_provider" -> ALIAS_SHAPE.matcher(value).matches();
+            default -> true;
+        };
     }
 
     /** All parsed non-null fields, in line order. */

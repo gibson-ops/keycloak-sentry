@@ -117,7 +117,12 @@ public class SentryReporterProviderFactory implements EventListenerProviderFacto
     /** Last line of defense: scrub every text field Sentry is about to send. */
     static SentryEvent scrub(SentryEvent event) {
         try {
-            if (event.getMessage() != null) {
+            boolean eventTitle = event.getFingerprints() != null
+                    && !event.getFingerprints().isEmpty()
+                    && "keycloak-event".equals(event.getFingerprints().get(0));
+            // Event titles ("CODE_TO_TOKEN_ERROR: invalid_code") are built from values the
+            // parser validated against Keycloak's own shapes; scrubbing would mangle them.
+            if (event.getMessage() != null && !eventTitle) {
                 event.getMessage().setMessage(Scrubber.scrub(event.getMessage().getMessage()));
                 event.getMessage().setFormatted(Scrubber.scrub(event.getMessage().getFormatted()));
             }

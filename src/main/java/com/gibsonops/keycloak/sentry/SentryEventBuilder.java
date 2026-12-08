@@ -166,7 +166,12 @@ public final class SentryEventBuilder {
             fingerprintBasis = normalize(Scrubber.scrub(basis, Scrubber.MAX_SHORT_LENGTH));
             key = "keycloak-log|" + logger + "|" + fingerprintBasis;
         }
-        if (rateLimiter != null && !rateLimiter.tryAcquire(key)) {
+        RateLimiter.Bucket bucket = line != null
+                ? RateLimiter.Bucket.EVENTS
+                : thrown != null || level.intValue() >= Level.SEVERE.intValue()
+                        ? RateLimiter.Bucket.ERRORS
+                        : RateLimiter.Bucket.WARNINGS;
+        if (rateLimiter != null && !rateLimiter.tryAcquire(key, bucket)) {
             return null;
         }
 

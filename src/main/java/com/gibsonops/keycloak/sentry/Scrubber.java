@@ -41,39 +41,48 @@ final class Scrubber {
     // Percent-encoded separators, decoded first so "code%3Dabc" is caught like "code=abc".
     private static final Pattern ENCODED = Pattern.compile("%(3[dDfF]|26|2[fF]|3[aA])");
 
-    // A token (run of non-space, non-quote characters), from its first "?" or "#" on.
-    // Anchored at the token start, so each token is scanned once.
-    private static final Pattern TOKEN_QUERY = Pattern.compile("(?<![^\\s\"'<>])([^\\s\"'<>?#]*+)[?#][^\\s\"'<>]*+");
+    // A token (run of non-space, non-quote characters), from its first "?" or "#" on, when
+    // what follows looks like parameters (contains =, & or /). "issue #1234" and "why?" are
+    // left alone. Anchored at the token start, so each token is scanned at most twice.
+    private static final Pattern TOKEN_QUERY = Pattern.compile(
+            "(?<![^\\s\"'<>])([^\\s\"'<>?#]*+)[?#](?=[^\\s\"'<>]*?[=&/])[^\\s\"'<>]*+");
 
     private static final Pattern JWT =
             Pattern.compile("eyJ[A-Za-z0-9_-]{5,}+\\.[A-Za-z0-9_-]{5,}+\\.[A-Za-z0-9_-]*+");
 
     private static final Pattern BEARER = Pattern.compile("(?i)\\b(bearer|basic)\\s++[A-Za-z0-9._~+/=-]++");
 
-    // [previous word and space] key ["] separator value, where value is a quoted string
-    // (escapes and spaces included) or a bare run.
+    // [previous word and space] key ["] separator value, where value is a double- or
+    // single-quoted string (escapes and spaces included) or a bare run. A bare run stops at
+    // "=", ":", "{", "[" and "(" so nested pairs are seen and resuming inside a non-secret
+    // value ("a=a=a=…", "http://http://…") stays linear. A secret's redaction is extended
+    // to the next separator in code.
     private static final Pattern PAIR = Pattern.compile(
             "(?<![\\w-])(?:([A-Za-z]{1,20}+)\\s)?([A-Za-z][\\w-]{0,59}+)(\"?\\s*+[=:]\\s*+)"
-                    + "(\"(?:[^\"\\\\]|\\\\.)*+\"|[^\\s\"&,;}]++)");
+                    + "(\"(?:[^\"\\\\]|\\\\.)*+\"|'(?:[^'\\\\]|\\\\.)*+'|[^\\s\"'&,;}{\\[(=:]++)");
 
-    /** Key-name parts that mark a credential. */
-    private static final Set<String> SECRET_PARTS = Set.of(
-            "password", "passwd", "pwd", "pass", "secret", "secrets", "token", "tokens", "credential",
-            "credentials", "assertion", "code", "otp", "totp", "key", "apikey", "cookie", "authorization",
-            "samlresponse", "samlrequest", "pin");
+    /** Short words that mark a credential only as a whole key-name part (so "keystore" is safe). */
+    private static final Set<String> SECRET_PARTS = Set.of("pwd", "pass", "code", "otp", "totp", "key", "pin");
+
+    /** Words that mark a credential anywhere inside a key-name part ("accesstoken", "passphrase"). */
+    private static final String[] SECRET_SUBSTRINGS = {
+        "password", "passwd", "passphrase", "secret", "token", "credential", "assertion", "privatekey",
+        "apikey", "cookie", "authorization", "samlresponse", "samlrequest",
+    };
 
     /** Whole key names (parts joined, lowercase) that are diagnostics, not credentials. */
     private static final Set<String> SAFE_KEYS = Set.of(
             "statuscode", "errorcode", "exitcode", "responsecode", "httpcode", "codechallengemethod",
             "keyid", "kid", "keytype", "keyuse", "keysize", "keyalgorithm", "keystore", "keystoretype",
             "tokentype", "tokenendpoint", "tokenurl", "tokenexpiration", "tokenlifespan", "credentialtype",
-            "passwordpolicy", "otppolicy", "otptype", "secretsize");
+            "passwordpolicy", "otppolicy", "otptype", "secretsize", "httpstatuscode", "returncode",
+            "reasoncode", "resultcode", "passthrough", "tokenexchange", "credentialid");
 
     // Keycloak event titles and admin event types: "CODE_TO_TOKEN_ERROR: invalid_code".
-    // Not possessive: the run must give back "_ERROR". Keys are at most 60 characters.
-    private static final Pattern EVENT_TYPE = Pattern.compile("[A-Z][A-Z0-9_]*_ERROR|ADMIN_[A-Z0-9_]+");
-
     private static final Pattern JSON_VALUE = Pattern.compile("(\"value\"\\s*+:\\s*+)\"(?:[^\"\\\\]|\\\\.)*+\"");
+
+    /** Characters that end a bare secret value. */
+    private static final String BARE_SECRET_END = "\"'&,;}";
 
     private static final Pattern PART_SPLIT = Pattern.compile("[_-]+|(?<=[a-z0-9])(?=[A-Z])");
 
@@ -117,22 +126,38 @@ final class Scrubber {
         return s;
     }
 
-    /** Redacts the value of each key/value pair whose key names a credential. */
+    /**
+     * Redacts the value of each key/value pair whose key names a credential. When a key isn't
+     * a credential, matching resumes at the start of its value, so pairs nested inside it
+     * ({@code config={clientSecret=…}}) are still checked.
+     */
     private static String redactPairs(String s) {
         Matcher m = PAIR.matcher(s);
         StringBuilder out = new StringBuilder(s.length());
-        while (m.find()) {
-            String previous = m.group(1);
-            String key = m.group(2);
-            String value = m.group(4);
-            String replacement = m.group();
-            if (isSecretKey(previous, key)) {
-                String redacted = value.startsWith("\"") ? "\"" + REDACTED + "\"" : REDACTED;
-                replacement = (previous == null ? "" : previous + " ") + key + m.group(3) + redacted;
+        int copied = 0;
+        int from = 0;
+        while (from < s.length() && m.find(from)) {
+            if (isSecretKey(m.group(1), m.group(2))) {
+                String value = m.group(4);
+                char quote = value.charAt(0);
+                boolean quoted = quote == '"' || quote == '\'';
+                int end = m.end();
+                if (!quoted) {
+                    // A bare secret runs to the next separator, "=" included ("ab=cd", base64 padding).
+                    while (end < s.length() && BARE_SECRET_END.indexOf(s.charAt(end)) < 0
+                            && !Character.isWhitespace(s.charAt(end))) {
+                        end++;
+                    }
+                }
+                out.append(s, copied, m.start(4)).append(quoted ? quote + REDACTED + quote : REDACTED);
+                copied = end;
+                from = end;
+            } else {
+                // Each step moves past at least the key, so this stays linear.
+                from = Math.max(m.start(4), from + 1);
             }
-            m.appendReplacement(out, Matcher.quoteReplacement(replacement));
         }
-        m.appendTail(out);
+        out.append(s, copied, s.length());
         return out.toString();
     }
 
@@ -144,9 +169,6 @@ final class Scrubber {
      * @return true when the key's value should be redacted
      */
     static boolean isSecretKey(String previous, String key) {
-        if (EVENT_TYPE.matcher(key).matches()) {
-            return false;
-        }
         StringBuilder joined = new StringBuilder();
         boolean secret = false;
         for (String part : PART_SPLIT.split(key)) {
@@ -154,6 +176,12 @@ final class Scrubber {
             joined.append(p);
             if (SECRET_PARTS.contains(p)) {
                 secret = true;
+            }
+            for (String word : SECRET_SUBSTRINGS) {
+                if (p.contains(word)) {
+                    secret = true;
+                    break;
+                }
             }
         }
         String whole = joined.toString();

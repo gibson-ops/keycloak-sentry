@@ -18,9 +18,10 @@ The extension attaches a handler to Keycloak's logging at startup. Every record 
 | Other warnings and errors | The log message | Logger and message template, with IDs, numbers, emails and URLs normalized so values in the message don't split the issue |
 
 Each issue sends at most `KC_SENTRY_MAX_EVENTS_PER_MINUTE` events per minute (default 10),
-and at most ten times that overall (at least 100), counted separately for failed-login events
-and for other warnings and errors. So a credential-stuffing run or a flood of bad requests
-can't burn the Sentry quota or crowd out real errors. The limit is checked before an event
+and at most ten times that overall (at least 100) in each of three budgets: failed-login
+events, other warnings, and errors (including anything with an exception). So a
+credential-stuffing run or a flood of bad requests can't burn the Sentry quota or crowd out
+real errors. The limit is checked before an event
 is assembled, so a rate-limited record costs little.
 
 Each event is tagged with what's needed to triage it:
@@ -57,17 +58,22 @@ allowlist of event fields is sent:
     same hash only until Keycloak restarts.
 - **Scrubbing:** messages, exception values, tags, extras and grouping keys pass through a
   scrubber before sending, and the event is dropped if scrubbing fails. The scrubber:
-  - cuts every token at its first `?` or `#`, which removes query strings and fragments from
-    URLs and paths (after decoding `%3D`-style escapes);
+  - cuts a token at its first `?` or `#` when what follows looks like parameters or a path
+    (contains `=`, `&` or `/`). That removes query strings and fragments from URLs and paths,
+    after decoding `%3D`-style escapes, while leaving "issue #42" alone;
   - redacts JWTs and `Bearer`/`Basic` credentials;
-  - redacts values whose key name has a part such as `secret`, `password`, `token`,
-    `credential`, `code`, `otp`, `key`, `assertion` or `cookie`. Key names are split on `_`, `-`
-    and camelCase, so `clientSecret`, `subject_token` and `code_verifier` are caught, while
-    diagnostics such as `statusCode`, `error code`, `keyId` and `token_type` are kept. Quoted
-    values are redacted whole, including spaces and escaped quotes. `"value"` in credential
-    JSON is redacted too.
+  - redacts values whose key name marks a credential. Key names are split on `_`, `-` and
+    camelCase. Long words (`password`, `passphrase`, `secret`, `token`, `credential`,
+    `privatekey`, `apikey`, `cookie`, …) count anywhere in a part. Short ones (`code`, `key`,
+    `otp`, `pin`, `pass`) only count as a whole part. So `clientSecret`, `accesstoken`,
+    `subject_token` and `code_verifier` are caught, while diagnostics such as `statusCode`,
+    `error code`, `keyId`, `keystore` and `token_type` are kept.
+  - redacts quoted values whole (single or double quotes, spaces and escapes included), checks
+    pairs nested inside other values (`config={clientSecret=…}`), and redacts `"value"` in
+    credential JSON.
 - **Limits:** the scrubber can't recognize an opaque token in free text that has no key name
-  beside it. Generic Keycloak warnings can also mention IDs, including session IDs, in their
+  beside it (`password is X`, `<password>X</password>`), or a value after a diagnostic key such
+  as `error code:`. Generic Keycloak warnings can also mention IDs, including session IDs, in their
   text. Treat the Sentry project as holding personal data: restrict access, choose the data
   region and retention deliberately, and keep Sentry's server-side scrubbing on as an extra layer.
 - **Sentry SDK defaults:** implicit PII collection, server-name lookup, the module list,

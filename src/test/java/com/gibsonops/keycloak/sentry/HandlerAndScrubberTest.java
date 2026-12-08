@@ -62,11 +62,11 @@ class HandlerAndScrubberTest {
         AtomicLong now = new AtomicLong(0);
         RateLimiter limiter = new RateLimiter(2, now::get);
 
-        assertTrue(limiter.tryAcquire("k"));
-        assertTrue(limiter.tryAcquire("k"));
-        assertFalse(limiter.tryAcquire("k"));
+        assertTrue(limiter.tryAcquire("k", RateLimiter.Bucket.WARNINGS));
+        assertTrue(limiter.tryAcquire("k", RateLimiter.Bucket.WARNINGS));
+        assertFalse(limiter.tryAcquire("k", RateLimiter.Bucket.WARNINGS));
         now.set(60_000);
-        assertTrue(limiter.tryAcquire("k"));
+        assertTrue(limiter.tryAcquire("k", RateLimiter.Bucket.WARNINGS));
     }
 
     @Test
@@ -136,19 +136,76 @@ class HandlerAndScrubberTest {
         int sent = 0;
         for (int issue = 0; issue < 50; issue++) {
             for (int i = 0; i < 10; i++) {
-                if (limiter.tryAcquire("keycloak-event|LOGIN_ERROR|e" + issue)) {
+                if (limiter.tryAcquire("keycloak-event|LOGIN_ERROR|e" + issue, RateLimiter.Bucket.EVENTS)) {
                     sent++;
                 }
             }
         }
         assertEquals(100, sent, "failed-login events capped at the overall ceiling");
-        assertTrue(limiter.tryAcquire("exception|org.keycloak.x|java.lang.IllegalStateException"));
+        assertTrue(limiter.tryAcquire("exception|org.keycloak.x|java.lang.IllegalStateException", RateLimiter.Bucket.ERRORS));
+        for (int issue = 0; issue < 50; issue++) {
+            for (int i = 0; i < 10; i++) {
+                limiter.tryAcquire("keycloak-log|w" + issue, RateLimiter.Bucket.WARNINGS);
+            }
+        }
+        assertTrue(limiter.tryAcquire("keycloak-log|org.keycloak.x|Real error", RateLimiter.Bucket.ERRORS),
+                "a warning flood leaves the error budget alone");
     }
 
     @Test
-    void eventTitlesAreNotMistakenForSecrets() {
-        assertEquals("CODE_TO_TOKEN_ERROR: invalid_code", Scrubber.scrub("CODE_TO_TOKEN_ERROR: invalid_code"));
-        assertEquals("REFRESH_TOKEN_ERROR: invalid_token", Scrubber.scrub("REFRESH_TOKEN_ERROR: invalid_token"));
+    void eventTitlesSurviveBeforeSend() {
+        SentryEvent event = new SentryEventBuilder(SentryReporterConfig.fromEnv(Map.of("SENTRY_DSN", "x"))).build(
+                java.util.logging.Level.WARNING, KeycloakEventLine.EVENTS_LOGGER, null,
+                "type=\"CODE_TO_TOKEN_ERROR\", realmName=\"acme\", userId=\"null\", ipAddress=\"192.0.2.1\", error=\"invalid_code\"",
+                null, RequestInfo.NONE);
+
+        SentryEvent sent = SentryReporterProviderFactory.scrub(event);
+
+        assertEquals("CODE_TO_TOKEN_ERROR: invalid_code", sent.getMessage().getMessage());
+    }
+
+    @Test
+    void adminPrefixedKeysAreRedacted() {
+        assertEquals("ADMIN_PASSWORD=[redacted]", Scrubber.scrub("ADMIN_PASSWORD=hunter2"));
+        assertEquals("ADMIN_CLIENT_SECRET: [redacted]", Scrubber.scrub("ADMIN_CLIENT_SECRET: s3cr3t"));
+    }
+
+    @Test
+    void nestedAndOtherSecretShapesAreRedacted() {
+        String[] leaks = {
+            "config={clientSecret=abc123, clientId=app}", "settings=[password=abc123]", "options=password=abc123",
+            "passphrase=abc123", "accesstoken=abc123", "CLIENTSECRET=abc123", "privatekey=abc123",
+            "password='abc123 two'", "token: 'abc123 def'", "secret=ab=abc123",
+        };
+        for (String leak : leaks) {
+            String scrubbed = Scrubber.scrub(leak);
+            assertFalse(scrubbed.contains("abc123"), leak + " -> " + scrubbed);
+        }
+        assertEquals("config={clientSecret=[redacted], clientId=app}", Scrubber.scrub("config={clientSecret=abc123, clientId=app}"));
+    }
+
+    @Test
+    void moreDiagnosticsAreKept() {
+        for (String text : new String[] {"http_status_code=404", "returnCode=7", "pass-through=yes", "error id #42 in Foo#bar"}) {
+            assertEquals(text, Scrubber.scrub(text));
+        }
+    }
+
+    @Test
+    void repeatedPairsScrubInLinearTime() {
+        for (String unit : new String[] {"a=", "a=a ", "x={", "k='v' ", "password=x "}) {
+            String attack = unit.repeat(8192 / unit.length());
+            long start = System.nanoTime();
+            Scrubber.scrub(attack);
+            long millis = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(millis < 50, unit + " run took " + millis + " ms");
+        }
+    }
+
+    @Test
+    void ordinaryQuestionMarksAndHashesAreKept() {
+        assertEquals("issue #1234 and why?", Scrubber.scrub("issue #1234 and why?"));
+        assertEquals("/cb", Scrubber.scrub("/cb?code=abc"));
     }
 
     @Test

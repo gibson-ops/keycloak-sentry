@@ -10,18 +10,27 @@ import java.util.function.LongSupplier;
  * <p>A credential-stuffing run or a flood of unauthenticated bad requests would otherwise
  * send one event per request, burning the Sentry quota and drowning real problems. Fixed
  * one-minute windows; the key map is cleared each window so it can't grow without bound.
- * There are also overall ceilings per minute, one for Keycloak event lines (failed logins)
- * and one for everything else, so a flood of failed logins can't crowd out real errors.
+ * There are also overall ceilings per minute, one per {@link Bucket}, so a flood of failed
+ * logins or of caller-triggered warnings can't crowd out real errors.
  */
 final class RateLimiter {
+
+    /** Separate overall budgets. */
+    enum Bucket {
+        /** Keycloak event lines (failed logins, failed admin actions). */
+        EVENTS,
+        /** Other warnings. */
+        WARNINGS,
+        /** Errors and anything with an exception. */
+        ERRORS
+    }
 
     /** Upper bound on distinct keys tracked within one window. */
     static final int MAX_KEYS = 2000;
 
     private final int perKeyPerMinute;
     private final int totalPerMinute;
-    private final AtomicInteger eventTotal = new AtomicInteger();
-    private final AtomicInteger otherTotal = new AtomicInteger();
+    private final java.util.EnumMap<Bucket, AtomicInteger> totals = new java.util.EnumMap<>(Bucket.class);
     private final LongSupplier clockMillis;
     private final ConcurrentHashMap<String, AtomicInteger> counts = new ConcurrentHashMap<>();
     private volatile long window = -1;
@@ -35,15 +44,19 @@ final class RateLimiter {
         // Each overall ceiling is ten issues' worth, at least 100 (saturating, no overflow).
         this.totalPerMinute = (int) Math.max(100L, Math.min(Integer.MAX_VALUE, perKeyPerMinute * 10L));
         this.clockMillis = clockMillis;
+        for (Bucket bucket : Bucket.values()) {
+            totals.put(bucket, new AtomicInteger());
+        }
     }
 
     /**
      * Records one event for a key.
      *
      * @param key grouping key
+     * @param bucket overall budget the event counts against
      * @return true when the event may be sent
      */
-    boolean tryAcquire(String key) {
+    boolean tryAcquire(String key, Bucket bucket) {
         if (perKeyPerMinute <= 0) {
             return true;
         }
@@ -52,8 +65,7 @@ final class RateLimiter {
             synchronized (this) {
                 if (current != window) {
                     counts.clear();
-                    eventTotal.set(0);
-                    otherTotal.set(0);
+                    totals.values().forEach(t -> t.set(0));
                     window = current;
                 }
             }
@@ -64,7 +76,6 @@ final class RateLimiter {
         if (counts.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > perKeyPerMinute) {
             return false;
         }
-        AtomicInteger bucket = key.startsWith("keycloak-event|") ? eventTotal : otherTotal;
-        return bucket.incrementAndGet() <= totalPerMinute;
+        return totals.get(bucket).incrementAndGet() <= totalPerMinute;
     }
 }

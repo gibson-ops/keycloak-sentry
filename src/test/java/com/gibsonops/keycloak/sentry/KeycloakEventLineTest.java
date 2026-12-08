@@ -105,6 +105,17 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void federatedUserIdsAndZonedIpv6AreKept() {
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", realmName=\"acme\", clientId=\"web-app\", "
+                        + "userId=\"f:3f2a1b4c-0000-4000-8000-123456789abc:first.last@example.org\", "
+                        + "ipAddress=\"fe80::1%eth0\", error=\"invalid_user_credentials\"");
+
+        assertEquals("f:3f2a1b4c-0000-4000-8000-123456789abc:first.last@example.org", line.get("userId"));
+        assertEquals("fe80::1%eth0", line.get("ipAddress"));
+    }
+
+    @Test
     void longWordRunsParseInLinearTime() {
         String run = "a".repeat(8000);
         String text = "type=\"LOGIN_ERROR\", clientId=\"\\\\\", " + run + ", error=\"client_not_found\"";

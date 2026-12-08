@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only by default; only the release job gets write access.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test, integration test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Verify (compile, unit tests, shaded JAR)
+        run: mvn -B --no-transfer-progress verify
+
+      - name: Integration test (Keycloak 26.8.1 + mock Sentry)
+        run: integration/run.sh
+
+      - name: Checksum
+        run: cd target && sha256sum keycloak-sentry-*.jar > SHA256SUMS
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keycloak-sentry-jar
+          path: |
+            target/keycloak-sentry-*.jar
+            target/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    # Only version tags (vX.Y.Z). The tag must point at a commit on main and match the pom version.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag is on main and matches the pom version
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "Tag ${GITHUB_REF_NAME} is not on main" >&2; exit 1; }
+          version=$(python3 -c 'import xml.etree.ElementTree as E; n={"m":"http://maven.apache.org/POM/4.0.0"}; print(E.parse("pom.xml").getroot().find("m:version", n).text)')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match pom version ${version}" >&2
+            exit 1
+          fi
+
+      # Publish the exact JAR the build job tested, not a rebuild.
+      - name: Download tested JAR
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: keycloak-sentry-jar
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" dist/keycloak-sentry-*.jar dist/SHA256SUMS --title "${GITHUB_REF_NAME}" --generate-notes

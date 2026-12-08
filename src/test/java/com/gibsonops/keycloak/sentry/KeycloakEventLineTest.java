@@ -94,6 +94,17 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void separatorTextCannotReplaceIpOrUserId() {
+        // client_id = \", ipAddress=   -> written as clientId="\\", ipAddress=", userId="null", …
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", realmId=\"r1\", realmName=\"acme\", clientId=\"\\\\\", ipAddress=\", "
+                        + "userId=\"null\", ipAddress=\"192.0.2.1\", error=\"client_not_found\"");
+
+        assertEquals("192.0.2.1", line.get("ipAddress"));
+        assertEquals("client_not_found", line.error());
+    }
+
+    @Test
     void longWordRunsParseInLinearTime() {
         String run = "a".repeat(8000);
         String text = "type=\"LOGIN_ERROR\", clientId=\"\\\\\", " + run + ", error=\"client_not_found\"";

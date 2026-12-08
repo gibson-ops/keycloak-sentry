@@ -53,6 +53,10 @@ public final class KeycloakEventLine {
     private static final Pattern TYPE_SHAPE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
     private static final Pattern ERROR_SHAPE = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,99}");
     private static final Pattern ALIAS_SHAPE = Pattern.compile("[A-Za-z0-9._-]{1,255}");
+    private static final Pattern IP_SHAPE = Pattern.compile("[0-9A-Fa-f:.%]{2,64}");
+    private static final Pattern ID_SHAPE = Pattern.compile("[\\w-]{1,64}");
+    // Keycloak's own separator text captured as a value: proof the parse is out of step.
+    private static final Pattern SEPARATOR_VALUE = Pattern.compile(", \\w++=");
 
     private final Map<String, String> fields;
     private final boolean admin;
@@ -91,7 +95,8 @@ public final class KeycloakEventLine {
                 continue;
             }
             String value = m.group(2) != null ? m.group(2).replace("\\\"", "\"") : m.group(3);
-            if (value != null && (value.startsWith("\\") || !hasExpectedShape(key, value))) {
+            if (value != null && (value.startsWith("\\") || SEPARATOR_VALUE.matcher(value).matches()
+                    || !hasExpectedShape(key, value))) {
                 // Injected or malformed: skip it, so the real field later in the line still counts.
                 continue;
             }
@@ -122,6 +127,8 @@ public final class KeycloakEventLine {
             case "type", "operationType", "resourceType" -> TYPE_SHAPE.matcher(value).matches();
             case "error" -> ERROR_SHAPE.matcher(value).matches();
             case "identity_provider" -> ALIAS_SHAPE.matcher(value).matches();
+            case "ipAddress" -> IP_SHAPE.matcher(value).matches();
+            case "userId" -> ID_SHAPE.matcher(value).matches();
             default -> true;
         };
     }

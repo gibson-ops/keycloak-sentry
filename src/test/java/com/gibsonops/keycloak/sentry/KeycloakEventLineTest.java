@@ -63,6 +63,16 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void quoteInCallerSuppliedClientIdDoesNotHideTheError() {
+        // client_id = x", a=   (Keycloak escapes the quote, not backslashes)
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", realmId=\"r1\", realmName=\"acme\", clientId=\"x\\\", a=\", "
+                        + "userId=\"null\", ipAddress=\"192.0.2.1\", error=\"client_not_found\"");
+
+        assertEquals("client_not_found", line.error());
+    }
+
+    @Test
     void veryLongValuesDoNotBreakParsing() {
         String longValue = "a".repeat(200_000);
         KeycloakEventLine line = KeycloakEventLine.parse(

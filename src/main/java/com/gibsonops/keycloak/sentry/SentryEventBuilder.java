@@ -141,11 +141,16 @@ public final class SentryEventBuilder {
         KeycloakEventLine line = KeycloakEventLine.EVENTS_LOGGER.equals(logger)
                 ? KeycloakEventLine.parse(message)
                 : null;
-        if (line != null && line.error() == null) {
-            // A success event logged at WARN (only if someone raised the listener's success level).
-            return null;
+        String eventError = line == null ? null : line.error();
+        if (line != null && eventError == null) {
+            if (!line.type().endsWith("_ERROR")) {
+                // A success event logged at WARN (only if someone raised the listener's success level).
+                return null;
+            }
+            // An error event whose error field couldn't be read: still report it.
+            eventError = "unparsed";
         }
-        if (line != null && config.ignoredEventErrors().contains(line.error())) {
+        if (line != null && config.ignoredEventErrors().contains(eventError)) {
             return null;
         }
 
@@ -153,7 +158,7 @@ public final class SentryEventBuilder {
         String fingerprintBasis = null;
         String key;
         if (line != null) {
-            key = "keycloak-event|" + line.type() + "|" + line.error();
+            key = "keycloak-event|" + line.type() + "|" + eventError;
         } else if (thrown != null) {
             key = "exception|" + logger + "|" + thrown.getClass().getName();
         } else {
@@ -176,7 +181,7 @@ public final class SentryEventBuilder {
         setTagIfPresent(event, "kc.identity_provider", req.brokerAlias());
 
         if (line != null) {
-            applyEventLine(event, line, req);
+            applyEventLine(event, line, eventError, req);
         } else {
             event.setMessage(message(Scrubber.scrub(message)));
             if (fingerprintBasis != null) {
@@ -186,9 +191,8 @@ public final class SentryEventBuilder {
         return event;
     }
 
-    private void applyEventLine(SentryEvent event, KeycloakEventLine line, RequestInfo request) {
+    private void applyEventLine(SentryEvent event, KeycloakEventLine line, String error, RequestInfo request) {
         String type = line.type();
-        String error = line.error();
         event.setMessage(message(type + ": " + error));
         event.setFingerprints(new ArrayList<>(List.of("keycloak-event", type, error)));
 

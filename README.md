@@ -18,8 +18,9 @@ The extension attaches a handler to Keycloak's logging at startup. Every record 
 | Other warnings and errors | The log message | Logger and message template, with IDs, numbers, emails and URLs normalized so values in the message don't split the issue |
 
 Each issue sends at most `KC_SENTRY_MAX_EVENTS_PER_MINUTE` events per minute (default 10),
-and all issues together at most ten times that (at least 100), so a credential-stuffing run
-or a flood of bad requests can't burn the Sentry quota. The limit is checked before an event
+and at most ten times that overall (at least 100), counted separately for failed-login events
+and for other warnings and errors. So a credential-stuffing run or a flood of bad requests
+can't burn the Sentry quota or crowd out real errors. The limit is checked before an event
 is assembled, so a rate-limited record costs little.
 
 Each event is tagged with what's needed to triage it:
@@ -56,11 +57,15 @@ allowlist of event fields is sent:
     same hash only until Keycloak restarts.
 - **Scrubbing:** messages, exception values, tags, extras and grouping keys pass through a
   scrubber before sending, and the event is dropped if scrubbing fails. The scrubber:
-  - removes query strings and fragments from URLs and paths, after decoding `%3D`-style escapes;
+  - cuts every token at its first `?` or `#`, which removes query strings and fragments from
+    URLs and paths (after decoding `%3D`-style escapes);
   - redacts JWTs and `Bearer`/`Basic` credentials;
-  - redacts values whose key name contains `secret`, `password`, `token`, `credential`, `code`,
-    `otp`, `key`, `assertion` or `cookie` (so `clientSecret`, `subject_token` and
-    `code_verifier` are caught), plus `"value"` in credential JSON.
+  - redacts values whose key name has a part such as `secret`, `password`, `token`,
+    `credential`, `code`, `otp`, `key`, `assertion` or `cookie`. Key names are split on `_`, `-`
+    and camelCase, so `clientSecret`, `subject_token` and `code_verifier` are caught, while
+    diagnostics such as `statusCode`, `error code`, `keyId` and `token_type` are kept. Quoted
+    values are redacted whole, including spaces and escaped quotes. `"value"` in credential
+    JSON is redacted too.
 - **Limits:** the scrubber can't recognize an opaque token in free text that has no key name
   beside it. Generic Keycloak warnings can also mention IDs, including session IDs, in their
   text. Treat the Sentry project as holding personal data: restrict access, choose the data
@@ -83,7 +88,7 @@ All through environment variables on the Keycloak container:
 | `KC_SENTRY_IGNORED_LOGGERS` | `org.keycloak.protocol.oidc.endpoints.TokenEndpoint.full-scope-allowed` | Comma-separated logger-name prefixes to skip. Setting it replaces the default |
 | `KC_SENTRY_IGNORED_EVENT_ERRORS` | *(none)* | Comma-separated event error codes to skip, e.g. `invalid_user_credentials` |
 | `KC_SENTRY_IGNORED_MESSAGE_PATTERN` | *(none)* | Regex matched against the first 2,000 characters of each message; matches are skipped. Keep it simple: it runs on every reported record |
-| `KC_SENTRY_MAX_EVENTS_PER_MINUTE` | `10` | Events per issue per minute; `0` turns the limit off |
+| `KC_SENTRY_MAX_EVENTS_PER_MINUTE` | `10` | Events per issue per minute; `0` turns all rate limiting off, including the overall ceilings |
 
 The default ignored logger is Keycloak's "Full scope allowed" warning, which is logged on
 every token request for clients with that switch on. Over five days in one production

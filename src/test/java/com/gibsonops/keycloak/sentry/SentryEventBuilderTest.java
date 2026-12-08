@@ -126,6 +126,15 @@ class SentryEventBuilderTest {
     }
 
     @Test
+    void errorEventWithUnreadableErrorIsStillReported() {
+        String line = "type=\"LOGIN_ERROR\", realmId=\"realm-1\", realmName=\"acme\"";
+
+        SentryEvent event = defaults().build(Level.WARNING, EVENTS, null, line, null, RequestInfo.NONE);
+
+        assertEquals("LOGIN_ERROR: unparsed", event.getMessage().getMessage());
+    }
+
+    @Test
     void failedAdminEventsAreGroupedByOperationAndResource() {
         String admin = "operationType=\"CREATE\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"admin-cli\", "
                 + "userId=\"u1\", ipAddress=\"192.0.2.5\", resourceType=\"USER\", resourcePath=\"users\", error=\"unknown_error\"";

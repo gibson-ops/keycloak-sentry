@@ -100,6 +100,52 @@ class HandlerAndScrubberTest {
     }
 
     @Test
+    void diagnosticsAreKept() {
+        String[] kept = {
+            "status code: 502", "Error code: invalid_grant", "Error_Code: 42", "Keycloak: started",
+            "Exit code: 1, keyId=rsa-generated, keystore: /opt/x.p12", "code_challenge_method: S256",
+            "token_type: Bearer",
+        };
+        for (String text : kept) {
+            assertEquals(text, Scrubber.scrub(text));
+        }
+    }
+
+    @Test
+    void moreSecretShapesAreRedacted() {
+        assertEquals("PASSWORD: [redacted]", Scrubber.scrub("PASSWORD: hunter2"));
+        assertFalse(Scrubber.scrub("{\"type\":\"password\",\"value\":\"ab\\\"cd-rest\"}").contains("cd-rest"));
+        assertFalse(Scrubber.scrub("{\"password\":\"correct horse battery staple\"}").contains("horse"));
+        assertEquals("uri:https://app/cb", Scrubber.scrub("uri:https://app/cb?foo=bar"));
+    }
+
+    @Test
+    void slashRunsScrubInLinearTime() {
+        for (String unit : new String[] {"-/", "=/", "(/", "http://"}) {
+            String attack = unit.repeat(8192 / unit.length());
+            long start = System.nanoTime();
+            Scrubber.scrub(attack);
+            long millis = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(millis < 50, unit + " run took " + millis + " ms");
+        }
+    }
+
+    @Test
+    void failedLoginFloodDoesNotCrowdOutOtherReports() {
+        RateLimiter limiter = new RateLimiter(10, () -> 0L);
+        int sent = 0;
+        for (int issue = 0; issue < 50; issue++) {
+            for (int i = 0; i < 10; i++) {
+                if (limiter.tryAcquire("keycloak-event|LOGIN_ERROR|e" + issue)) {
+                    sent++;
+                }
+            }
+        }
+        assertEquals(100, sent, "failed-login events capped at the overall ceiling");
+        assertTrue(limiter.tryAcquire("exception|org.keycloak.x|java.lang.IllegalStateException"));
+    }
+
+    @Test
     void eventTitlesAreNotMistakenForSecrets() {
         assertEquals("CODE_TO_TOKEN_ERROR: invalid_code", Scrubber.scrub("CODE_TO_TOKEN_ERROR: invalid_code"));
         assertEquals("REFRESH_TOKEN_ERROR: invalid_token", Scrubber.scrub("REFRESH_TOKEN_ERROR: invalid_token"));

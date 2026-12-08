@@ -39,8 +39,11 @@ public final class KeycloakEventLine {
     private static final Pattern PAIR =
             Pattern.compile("(\\w+)=(?:\"((?:[^\"\\\\]++|\\\\.)*+)\"|([^,\\s]++))");
 
-    // An escaped quote followed by ", key=" inside a value means a trailing backslash in an
-    // earlier value swallowed the closing quote: everything after it is unreliable.
+    // In a detail value, an escaped quote followed by ", key=" means a trailing backslash
+    // swallowed the closing quote, so the details after it are unreliable. Not applied to
+    // the fixed prefix (which ends at error= or resourcePath=): Keycloak escapes quotes but
+    // not backslashes, so a caller-supplied client_id containing a quote looks the same, and
+    // stopping there would hide the event's error.
     private static final Pattern DESYNC = Pattern.compile("\\\\\", \\w++=");
 
     private final Map<String, String> fields;
@@ -64,9 +67,13 @@ public final class KeycloakEventLine {
         String line = message.length() > MAX_LINE_LENGTH ? message.substring(0, MAX_LINE_LENGTH) : message;
         Map<String, String> raw = new LinkedHashMap<>();
         Matcher m = PAIR.matcher(line);
+        boolean inDetails = false;
         while (m.find()) {
-            if (m.group(2) != null && DESYNC.matcher(m.group(2)).find()) {
+            if (inDetails && m.group(2) != null && DESYNC.matcher(m.group(2)).find()) {
                 break;
+            }
+            if ("error".equals(m.group(1)) || "resourcePath".equals(m.group(1))) {
+                inDetails = true;
             }
             String value = m.group(2) != null ? m.group(2).replace("\\\"", "\"") : m.group(3);
             // First occurrence wins, even "null", so later (caller-influenced) text can't override it.

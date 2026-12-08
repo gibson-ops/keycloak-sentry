@@ -1,39 +1,59 @@
 package com.gibsonops.keycloak.sentry;
 
-import io.sentry.Sentry;
 import io.sentry.SentryEvent;
-import java.util.logging.Handler;
-import java.util.logging.LogRecord;
-import java.util.logging.SimpleFormatter;
+import java.util.function.Consumer;
+import org.jboss.logmanager.ExtHandler;
 import org.jboss.logmanager.ExtLogRecord;
 
 /**
- * A {@code java.util.logging} handler attached to Keycloak's root logger that sends
- * qualifying records to Sentry.
+ * A JBoss LogManager handler attached to Keycloak's root logger that sends qualifying
+ * records to Sentry.
  *
- * <p>Sending is asynchronous (the Sentry SDK queues events on its own thread), so a
- * login request never waits on Sentry. Any failure here is swallowed: reporting must
+ * <p>It extends {@link ExtHandler} on purpose: JBoss LogManager hands plain
+ * {@code java.util.logging} handlers a pre-formatted copy of printf-style records, which
+ * would put user names and IDs into the grouping key. An {@code ExtHandler} gets the
+ * original record, so {@code getMessage()} is still the template.
+ *
+ * <p>Order of work, cheapest first: level and logger checks, then the thread check, then
+ * formatting and request lookup, then the rate limit. Sending is asynchronous (the Sentry
+ * SDK queues events on its own thread), and any failure here is swallowed: reporting must
  * never break Keycloak.
  */
-final class SentryLogHandler extends Handler {
+final class SentryLogHandler extends ExtHandler {
 
     private static final ThreadLocal<Boolean> PUBLISHING = ThreadLocal.withInitial(() -> false);
 
     private final SentryEventBuilder builder;
-    private final SimpleFormatter fallbackFormatter = new SimpleFormatter();
+    private final RateLimiter rateLimiter;
+    private final Consumer<SentryEvent> sink;
 
-    SentryLogHandler(SentryEventBuilder builder, SentryReporterConfig config) {
+    /**
+     * @param builder turns records into events
+     * @param config reporter settings
+     * @param sink where events go (Sentry.captureEvent in production)
+     */
+    SentryLogHandler(SentryEventBuilder builder, SentryReporterConfig config, Consumer<SentryEvent> sink) {
         this.builder = builder;
+        this.rateLimiter = new RateLimiter(config.maxEventsPerMinute(), System::currentTimeMillis);
+        this.sink = sink;
         setLevel(config.minLevel());
     }
 
     @Override
-    public void publish(LogRecord record) {
-        if (record == null || !isLoggable(record) || PUBLISHING.get()) {
+    protected void doPublish(ExtLogRecord record) {
+        if (record == null || PUBLISHING.get()) {
             return;
         }
-        PUBLISHING.set(true);
         try {
+            if (!builder.isCandidate(record.getLevel(), record.getLoggerName())) {
+                return;
+            }
+            String thread = record.getThreadName() != null ? record.getThreadName() : Thread.currentThread().getName();
+            if (thread.startsWith("Sentry")) {
+                // The SDK's own sender threads: never report what happens there.
+                return;
+            }
+            PUBLISHING.set(true);
             SentryEvent event = builder.build(
                     record.getLevel(),
                     record.getLoggerName(),
@@ -41,11 +61,9 @@ final class SentryLogHandler extends Handler {
                     formattedMessage(record),
                     record.getThrown(),
                     RequestInfo.current());
-            if (event != null) {
-                event.setTag("thread", record instanceof ExtLogRecord ext && ext.getThreadName() != null
-                        ? ext.getThreadName()
-                        : Thread.currentThread().getName());
-                Sentry.captureEvent(event);
+            if (event != null && rateLimiter.tryAcquire(SentryEventBuilder.groupingKey(event))) {
+                event.setTag("thread", thread);
+                sink.accept(event);
             }
         } catch (Throwable ignored) {
             // Reporting must never break the server.
@@ -54,21 +72,12 @@ final class SentryLogHandler extends Handler {
         }
     }
 
-    /** JBoss records format themselves (printf or MessageFormat style); plain JUL records use the formatter. */
-    private String formattedMessage(LogRecord record) {
-        if (record instanceof ExtLogRecord ext) {
-            return ext.getFormattedMessage();
+    /** The record formatted, falling back to the raw message if its format string is broken. */
+    private static String formattedMessage(ExtLogRecord record) {
+        try {
+            return record.getFormattedMessage();
+        } catch (RuntimeException e) {
+            return record.getMessage();
         }
-        return fallbackFormatter.formatMessage(record);
-    }
-
-    @Override
-    public void flush() {
-        // The Sentry SDK flushes on its own schedule and on close.
-    }
-
-    @Override
-    public void close() {
-        // Sentry itself is closed by the factory.
     }
 }

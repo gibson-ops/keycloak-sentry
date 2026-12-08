@@ -1,8 +1,9 @@
 package com.gibsonops.keycloak.sentry;
 
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.keycloak.models.KeycloakContext;
+import org.keycloak.http.HttpRequest;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.utils.KeycloakSessionUtil;
 
@@ -14,6 +15,10 @@ import org.keycloak.utils.KeycloakSessionUtil;
  * SAML {@code RelayState}, which names no identity provider, still gets tagged with one:
  * the provider's alias is in the path ({@code /realms/{realm}/broker/{alias}/…}).
  *
+ * <p>Only the raw request is read ({@code getHttpRequest().getUri()}), never
+ * {@code KeycloakContext.getUri()}: that one lazily creates a hostname provider inside the
+ * session, which can break the session's own close if it happens while it is closing.
+ *
  * @param path request path without the query string, or null
  * @param realm realm name from the path, or null
  * @param brokerAlias identity-provider alias from a {@code /broker/} path, or null
@@ -23,7 +28,10 @@ public record RequestInfo(String path, String realm, String brokerAlias, String 
 
     static final RequestInfo NONE = new RequestInfo(null, null, null, null);
 
-    private static final Pattern REALM_PATH = Pattern.compile("/realms/([^/]+)(?:/broker/([^/]+))?");
+    private static final Pattern REALM_PATH = Pattern.compile("^/realms/([^/]+)(?:/broker/([^/]+))?");
+
+    /** Path segments after {@code /broker/} that are Keycloak endpoints, not provider aliases. */
+    private static final Set<String> BROKER_ENDPOINTS = Set.of("after-first-broker-login", "after-post-broker-login");
 
     /**
      * Reads the current request from Keycloak's thread-local session.
@@ -33,12 +41,17 @@ public record RequestInfo(String path, String realm, String brokerAlias, String 
     static RequestInfo current() {
         try {
             KeycloakSession session = KeycloakSessionUtil.getKeycloakSession();
-            if (session == null) {
+            if (session == null || session.isClosed()) {
                 return NONE;
             }
-            KeycloakContext context = session.getContext();
-            String path = context.getUri() == null ? null : context.getUri().getRequestUri().getPath();
-            String address = context.getConnection() == null ? null : context.getConnection().getRemoteAddr();
+            HttpRequest request = session.getContext().getHttpRequest();
+            if (request == null || request.getUri() == null) {
+                return NONE;
+            }
+            String path = request.getUri().getRequestUri().getPath();
+            String address = session.getContext().getConnection() == null
+                    ? null
+                    : session.getContext().getConnection().getRemoteAddr();
             return fromPath(path, address);
         } catch (Throwable t) {
             // Never let request lookup break logging (no request scope, shutdown, etc.).
@@ -63,6 +76,9 @@ public record RequestInfo(String path, String realm, String brokerAlias, String 
         if (m.find()) {
             realm = m.group(1);
             alias = m.group(2);
+            if (alias != null && BROKER_ENDPOINTS.contains(alias)) {
+                alias = null;
+            }
         }
         return new RequestInfo(path, realm, alias, clientAddress);
     }

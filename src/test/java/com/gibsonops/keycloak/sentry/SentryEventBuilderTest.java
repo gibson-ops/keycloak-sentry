@@ -1,8 +1,10 @@
 package com.gibsonops.keycloak.sentry;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.sentry.SentryEvent;
 import io.sentry.SentryLevel;
@@ -15,14 +17,15 @@ class SentryEventBuilderTest {
 
     private static final String EVENTS = KeycloakEventLine.EVENTS_LOGGER;
 
-    // Lines in the format Keycloak 26.8 writes (realm, clients, providers and IPs are made up).
+    // Lines in the format Keycloak 26.8 writes. Realm, clients, providers, users and IPs are made up.
     private static final String SAML_RELAYSTATE_EVENT =
             "type=\"LOGIN_ERROR\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"null\", "
                     + "userId=\"null\", ipAddress=\"203.0.113.10\", error=\"invalid_saml_response\"";
     private static final String USER_NOT_FOUND_EVENT =
             "type=\"LOGIN_ERROR\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"web-app\", "
-                    + "userId=\"null\", ipAddress=\"192.168.1.5\", error=\"user_not_found\", auth_method=\"openid-connect\", "
-                    + "username=\"someone@example.org\"";
+                    + "userId=\"null\", sessionId=\"sess-123\", ipAddress=\"192.0.2.5\", error=\"user_not_found\", "
+                    + "auth_method=\"openid-connect\", username=\"someone@example.org\", code_id=\"code-456\", "
+                    + "redirect_uri=\"https://app.example.org/cb?code=SECRETCODE&state=abc\", authSessionParentId=\"ap-1\"";
     private static final String IDP_LINKED_EVENT =
             "type=\"IDENTITY_PROVIDER_LOGIN_ERROR\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"web-app\", "
                     + "userId=\"5b1c\", ipAddress=\"203.0.113.20\", error=\"identityProviderAlreadyLinkedToCurrentUserMessage\", "
@@ -49,8 +52,46 @@ class SentryEventBuilderTest {
         assertEquals("web-app", event.getTag("kc.client"));
         assertEquals("someone@example.org", event.getUser().getUsername());
         assertEquals("someone@example.org", event.getUser().getEmail());
-        assertEquals("192.168.1.5", event.getUser().getIpAddress());
+        assertEquals("192.0.2.5", event.getUser().getIpAddress());
         assertNull(event.getUser().getId(), "\"null\" must be treated as absent");
+    }
+
+    @Test
+    void onlyAllowlistedEventFieldsAreSent() {
+        SentryEvent event = defaults().build(Level.WARNING, EVENTS, null, USER_NOT_FOUND_EVENT, null, RequestInfo.NONE);
+
+        Map<String, Object> extras = event.getExtras();
+        assertFalse(extras.containsKey("kc.sessionId"));
+        assertFalse(extras.containsKey("kc.code_id"));
+        assertFalse(extras.containsKey("kc.authSessionParentId"));
+        assertFalse(extras.containsKey("log_message"));
+        assertFalse(extras.containsKey("kc.username"), "username goes in the user field only");
+        assertEquals("https://app.example.org/cb", extras.get("kc.redirect_uri"));
+        assertFalse(extras.toString().contains("SECRETCODE"));
+    }
+
+    @Test
+    void unresolvedNonEmailUsernameIsHashed() {
+        String line = USER_NOT_FOUND_EVENT.replace("someone@example.org", "hunter2-password!");
+
+        SentryEvent event = defaults().build(Level.WARNING, EVENTS, null, line, null, RequestInfo.NONE);
+
+        String username = event.getUser().getUsername();
+        assertTrue(username.startsWith("unresolved:"), username);
+        assertFalse(username.contains("hunter2"));
+        assertNull(event.getUser().getEmail());
+    }
+
+    @Test
+    void emailShapeCheck() {
+        assertEquals("first.last@sub.example.co", SentryEventBuilder.safeUsername("first.last@sub.example.co", null));
+        assertTrue(SentryEventBuilder.safeUsername("no-at-sign", null).startsWith("unresolved:"));
+        assertTrue(SentryEventBuilder.safeUsername("pass word@x", null).startsWith("unresolved:"));
+    }
+
+    @Test
+    void resolvedUsernameIsKeptEvenWhenNotAnEmail() {
+        assertEquals("jdoe", SentryEventBuilder.safeUsername("jdoe", "user-id-1"));
     }
 
     @Test
@@ -73,6 +114,24 @@ class SentryEventBuilderTest {
     }
 
     @Test
+    void successEventsAreNotReported() {
+        String success = "type=\"LOGIN\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"web-app\", "
+                + "userId=\"u1\", ipAddress=\"192.0.2.5\", auth_method=\"openid-connect\"";
+        assertNull(defaults().build(Level.WARNING, EVENTS, null, success, null, RequestInfo.NONE));
+    }
+
+    @Test
+    void failedAdminEventsAreGroupedByOperationAndResource() {
+        String admin = "operationType=\"CREATE\", realmId=\"realm-1\", realmName=\"acme\", clientId=\"admin-cli\", "
+                + "userId=\"u1\", ipAddress=\"192.0.2.5\", resourceType=\"USER\", resourcePath=\"users\", error=\"unknown_error\"";
+
+        SentryEvent event = defaults().build(Level.WARNING, EVENTS, null, admin, null, RequestInfo.NONE);
+
+        assertEquals("ADMIN_CREATE_USER: unknown_error", event.getMessage().getMessage());
+        assertEquals(List.of("keycloak-event", "ADMIN_CREATE_USER", "unknown_error"), event.getFingerprints());
+    }
+
+    @Test
     void plainErrorIsGroupedByLoggerAndTemplate() {
         SentryEvent event = defaults().build(
                 Level.SEVERE,
@@ -90,13 +149,29 @@ class SentryEventBuilderTest {
     }
 
     @Test
-    void templateKeepsSubstitutedValuesFromSplittingTheIssue() {
+    void valuesBuiltIntoMessagesDoNotSplitTheIssue() {
         SentryEventBuilder b = defaults();
-        SentryEvent a = b.build(Level.WARNING, "org.keycloak.x", "Mapper '%s' failed", "Mapper 'A' failed", null, RequestInfo.NONE);
-        SentryEvent c = b.build(Level.WARNING, "org.keycloak.x", "Mapper '%s' failed", "Mapper 'B' failed", null, RequestInfo.NONE);
+        SentryEvent a = b.build(Level.WARNING, "org.keycloak.x", null,
+                "Failed backchannel logout to: https://a.example.org/logout?x=1 for 3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+                null, RequestInfo.NONE);
+        SentryEvent c = b.build(Level.WARNING, "org.keycloak.x", null,
+                "Failed backchannel logout to: https://b.example.org/other for 9b2c1d4e-1111-2222-3333-444455556666",
+                null, RequestInfo.NONE);
 
         assertEquals(a.getFingerprints(), c.getFingerprints());
-        assertEquals("Mapper 'A' failed", a.getMessage().getMessage());
+    }
+
+    @Test
+    void messagesAreScrubbed() {
+        SentryEvent event = defaults().build(Level.SEVERE, "org.keycloak.broker", null,
+                "Unexpected response from token endpoint https://idp.example.org/token?code=abc123. "
+                        + "Response: {\"access_token\":\"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl\",\"token_type\":\"bearer\"}",
+                null, RequestInfo.NONE);
+
+        String text = event.getMessage().getMessage();
+        assertFalse(text.contains("abc123"), text);
+        assertFalse(text.contains("eyJhbGciOiJSUzI1NiJ9"), text);
+        assertTrue(text.contains("https://idp.example.org/token"), text);
     }
 
     @Test
@@ -106,17 +181,12 @@ class SentryEventBuilderTest {
 
         assertNotNull(event.getThrowable());
         assertNull(event.getFingerprints());
+        assertEquals("exception|org.keycloak.services|java.lang.IllegalStateException", SentryEventBuilder.groupingKey(event));
     }
 
     @Test
     void fullScopeAllowedWarningIsIgnoredByDefault() {
-        assertNull(defaults().build(
-                Level.WARNING,
-                SentryReporterConfig.FULL_SCOPE_ALLOWED_LOGGER,
-                "Client '%s' in the realm '%s' has 'Full scope allowed' switch enabled.",
-                "Client 'web-app' in the realm 'acme' has 'Full scope allowed' switch enabled.",
-                null,
-                RequestInfo.NONE));
+        assertFalse(defaults().isCandidate(Level.WARNING, SentryReporterConfig.FULL_SCOPE_ALLOWED_LOGGER));
     }
 
     @Test
@@ -129,8 +199,8 @@ class SentryEventBuilderTest {
 
     @Test
     void ownAndSdkLoggersAreNeverReported() {
-        assertNull(defaults().build(Level.SEVERE, "com.gibsonops.keycloak.sentry.SentryReporterProviderFactory", "x", "x", null, RequestInfo.NONE));
-        assertNull(defaults().build(Level.SEVERE, "io.sentry.transport", "x", "x", null, RequestInfo.NONE));
+        assertFalse(defaults().isCandidate(Level.SEVERE, "com.gibsonops.keycloak.sentry.SentryReporterProviderFactory"));
+        assertFalse(defaults().isCandidate(Level.SEVERE, "io.sentry.transport"));
     }
 
     @Test
@@ -147,10 +217,21 @@ class SentryEventBuilderTest {
     }
 
     @Test
+    void invalidIgnorePatternIsReportedNotFatal() {
+        SentryReporterConfig config = SentryReporterConfig.fromEnv(Map.of(
+                "SENTRY_DSN", "x", "KC_SENTRY_IGNORED_MESSAGE_PATTERN", "(", "KC_SENTRY_MAX_EVENTS_PER_MINUTE", "lots"));
+
+        assertTrue(config.enabled());
+        assertNull(config.ignoredMessagePattern());
+        assertEquals(SentryReporterConfig.DEFAULT_MAX_EVENTS_PER_MINUTE, config.maxEventsPerMinute());
+        assertEquals(2, config.problems().size());
+    }
+
+    @Test
     void customIgnoredLoggersReplaceTheDefault() {
         SentryEventBuilder b = builder(Map.of("SENTRY_DSN", "x", "KC_SENTRY_IGNORED_LOGGERS", "org.hibernate"));
 
-        assertNull(b.build(Level.WARNING, "org.hibernate.orm.deprecation", "x", "x", null, RequestInfo.NONE));
-        assertNotNull(b.build(Level.WARNING, SentryReporterConfig.FULL_SCOPE_ALLOWED_LOGGER, "x", "x", null, RequestInfo.NONE));
+        assertFalse(b.isCandidate(Level.WARNING, "org.hibernate.orm.deprecation"));
+        assertTrue(b.isCandidate(Level.WARNING, SentryReporterConfig.FULL_SCOPE_ALLOWED_LOGGER));
     }
 }

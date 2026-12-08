@@ -3,6 +3,7 @@ package com.gibsonops.keycloak.sentry;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
@@ -39,6 +40,35 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void laterTextCannotOverrideAnEarlierField() {
+        // A crafted detail that tries to set userId after Keycloak already wrote userId="null".
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", userId=\"null\", ipAddress=\"192.0.2.1\", error=\"user_not_found\", "
+                        + "username=\"x\\\", userId=\\\"victim\", identity_provider=\"spoofed\"");
+
+        assertNull(line.get("userId"));
+    }
+
+    @Test
+    void veryLongValuesDoNotBreakParsing() {
+        String longValue = "a".repeat(200_000);
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", error=\"invalid_redirect_uri\", redirect_uri=\"https://x.example/" + longValue + "\"");
+
+        assertEquals("LOGIN_ERROR", line.type());
+        assertEquals("invalid_redirect_uri", line.error());
+    }
+
+    @Test
+    void adminEventLines() {
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "operationType=\"DELETE\", realmId=\"r1\", resourceType=\"CLIENT\", error=\"x\"");
+
+        assertTrue(line.isAdminEvent());
+        assertEquals("ADMIN_DELETE_CLIENT", line.type());
+    }
+
+    @Test
     void linesWithoutATypeAreNotEvents() {
         assertNull(KeycloakEventLine.parse("Something else happened"));
         assertNull(KeycloakEventLine.parse(null));
@@ -46,10 +76,12 @@ class KeycloakEventLineTest {
 
     @Test
     void requestPathYieldsRealmAndBrokerAlias() {
-        RequestInfo broker = RequestInfo.fromPath("/realms/acme/broker/district-b-saml/endpoint", "1.2.3.4");
+        RequestInfo broker = RequestInfo.fromPath("/realms/acme/broker/district-b-saml/endpoint", "192.0.2.4");
         assertEquals("acme", broker.realm());
         assertEquals("district-b-saml", broker.brokerAlias());
-        assertEquals("1.2.3.4", broker.clientAddress());
+        assertEquals("192.0.2.4", broker.clientAddress());
+
+        assertNull(RequestInfo.fromPath("/realms/acme/broker/after-first-broker-login", null).brokerAlias());
 
         RequestInfo token = RequestInfo.fromPath("/realms/master/protocol/openid-connect/token", null);
         assertEquals("master", token.realm());

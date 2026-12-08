@@ -23,8 +23,9 @@ import java.util.regex.Pattern;
  * fields that follow it. To keep a crafted value from overriding a trusted field, the first
  * occurrence of a key wins, including when its value is {@code "null"}.
  *
- * <p>Values may be quoted (Keycloak 26) or bare (older versions). The string {@code "null"}
- * is treated as absent.
+ * <p>Values may be quoted (Keycloak 26) or bare (older versions, or the listener's
+ * {@code quotes} option set to none). In a quoted line, bare values are ignored: they can
+ * only be text a caller smuggled in. The string {@code "null"} is treated as absent.
  */
 public final class KeycloakEventLine {
 
@@ -37,7 +38,7 @@ public final class KeycloakEventLine {
     // key="value with \"escapes\"" or key=bare-value. Possessive quantifiers: the regex
     // never backtracks or recurses per character, so long values can't overflow the stack.
     private static final Pattern PAIR =
-            Pattern.compile("(\\w+)=(?:\"((?:[^\"\\\\]++|\\\\.)*+)\"|([^,\\s]++))");
+            Pattern.compile("(?<!\\w)(\\w++)=(?:\"((?:[^\"\\\\]++|\\\\.)*+)\"|([^,\\s]++))");
 
     // In a detail value, an escaped quote followed by ", key=" means a trailing backslash
     // swallowed the closing quote, so the details after it are unreliable. Not applied to
@@ -73,6 +74,9 @@ public final class KeycloakEventLine {
         }
         String line = message.length() > MAX_LINE_LENGTH ? message.substring(0, MAX_LINE_LENGTH) : message;
         Map<String, String> raw = new LinkedHashMap<>();
+        // Keycloak 26 quotes every value. A caller can't produce an unescaped quote, so in a
+        // quoted line a bare value can only be injected text: ignore it.
+        boolean quotedLine = line.startsWith("type=\"") || line.startsWith("operationType=\"");
         Matcher m = PAIR.matcher(line);
         boolean inDetails = false;
         while (m.find()) {
@@ -83,6 +87,9 @@ public final class KeycloakEventLine {
                 inDetails = true;
             }
             String key = m.group(1);
+            if (quotedLine && m.group(2) == null) {
+                continue;
+            }
             String value = m.group(2) != null ? m.group(2).replace("\\\"", "\"") : m.group(3);
             if (value != null && (value.startsWith("\\") || !hasExpectedShape(key, value))) {
                 // Injected or malformed: skip it, so the real field later in the line still counts.

@@ -108,6 +108,10 @@ listener this extension registers is only a startup hook and doesn't need to be 
 anywhere. Keycloak logs a `KC-SERVICES0047` warning at boot about it being an internal SPI;
 that's expected.
 
+Keep the listener's default quoting of values (don't set its `quotes` option to none). With
+quoting, text a caller smuggles into a value such as `client_id` can't pose as another field;
+without it, the parser can't tell the difference.
+
 ## Installation
 
 Add the JAR to Keycloak's `providers/` directory before `kc.sh build`:

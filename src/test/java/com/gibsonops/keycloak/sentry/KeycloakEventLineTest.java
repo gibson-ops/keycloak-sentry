@@ -83,6 +83,28 @@ class KeycloakEventLineTest {
     }
 
     @Test
+    void bareValuesInAQuotedLineAreIgnored() {
+        // client_id = \", error=evil, identity_provider=other, z=   -> written as clientId="\\", error=evil, …
+        KeycloakEventLine line = KeycloakEventLine.parse(
+                "type=\"LOGIN_ERROR\", realmId=\"r1\", realmName=\"acme\", clientId=\"\\\\\", error=evil, "
+                        + "identity_provider=other, z=\", userId=\"null\", ipAddress=\"192.0.2.1\", error=\"client_not_found\"");
+
+        assertEquals("client_not_found", line.error());
+        assertNull(line.get("identity_provider"));
+    }
+
+    @Test
+    void longWordRunsParseInLinearTime() {
+        String run = "a".repeat(8000);
+        String text = "type=\"LOGIN_ERROR\", clientId=\"\\\\\", " + run + ", error=\"client_not_found\"";
+        long start = System.nanoTime();
+        KeycloakEventLine line = KeycloakEventLine.parse(text);
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(millis < 50, "parse took " + millis + " ms");
+        assertEquals("client_not_found", line.error());
+    }
+
+    @Test
     void veryLongValuesDoNotBreakParsing() {
         String longValue = "a".repeat(200_000);
         KeycloakEventLine line = KeycloakEventLine.parse(

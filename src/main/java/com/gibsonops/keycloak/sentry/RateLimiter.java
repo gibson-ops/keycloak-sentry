@@ -25,14 +25,16 @@ final class RateLimiter {
         ERRORS
     }
 
-    /** Upper bound on distinct keys tracked within one window. */
+    /** Upper bound on distinct keys tracked per budget within one window. */
     static final int MAX_KEYS = 2000;
 
     private final int perKeyPerMinute;
     private final int totalPerMinute;
     private final java.util.EnumMap<Bucket, AtomicInteger> totals = new java.util.EnumMap<>(Bucket.class);
     private final LongSupplier clockMillis;
-    private final ConcurrentHashMap<String, AtomicInteger> counts = new ConcurrentHashMap<>();
+    // One key map per budget, so filling one with distinct keys can't block the others.
+    private final java.util.EnumMap<Bucket, ConcurrentHashMap<String, AtomicInteger>> counts =
+            new java.util.EnumMap<>(Bucket.class);
     private volatile long window = -1;
 
     /**
@@ -46,6 +48,7 @@ final class RateLimiter {
         this.clockMillis = clockMillis;
         for (Bucket bucket : Bucket.values()) {
             totals.put(bucket, new AtomicInteger());
+            counts.put(bucket, new ConcurrentHashMap<>());
         }
     }
 
@@ -64,16 +67,17 @@ final class RateLimiter {
         if (current != window) {
             synchronized (this) {
                 if (current != window) {
-                    counts.clear();
+                    counts.values().forEach(ConcurrentHashMap::clear);
                     totals.values().forEach(t -> t.set(0));
                     window = current;
                 }
             }
         }
-        if (counts.size() >= MAX_KEYS && !counts.containsKey(key)) {
+        ConcurrentHashMap<String, AtomicInteger> keys = counts.get(bucket);
+        if (keys.size() >= MAX_KEYS && !keys.containsKey(key)) {
             return false;
         }
-        if (counts.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > perKeyPerMinute) {
+        if (keys.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet() > perKeyPerMinute) {
             return false;
         }
         return totals.get(bucket).incrementAndGet() <= totalPerMinute;

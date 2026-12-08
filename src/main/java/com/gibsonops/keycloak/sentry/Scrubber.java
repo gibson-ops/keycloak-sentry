@@ -55,11 +55,12 @@ final class Scrubber {
     // [previous word and space] key ["] separator value, where value is a double- or
     // single-quoted string (escapes and spaces included) or a bare run. A bare run stops at
     // "=", ":", "{", "[" and "(" so nested pairs are seen and resuming inside a non-secret
-    // value ("a=a=a=…", "http://http://…") stays linear. A secret's redaction is extended
-    // to the next separator in code.
+    // value ("a=a=a=…", "http://http://…") stays linear. A value that opens a bracket is
+    // matched as just the bracket; for a secret, the redaction runs to the matching close.
+    // A secret's bare redaction is extended to the next separator in code.
     private static final Pattern PAIR = Pattern.compile(
             "(?<![\\w-])(?:([A-Za-z]{1,20}+)\\s)?([A-Za-z][\\w-]{0,59}+)(\"?\\s*+[=:]\\s*+)"
-                    + "(\"(?:[^\"\\\\]|\\\\.)*+\"|'(?:[^'\\\\]|\\\\.)*+'|[^\\s\"'&,;}{\\[(=:]++)");
+                    + "(\"(?:[^\"\\\\]|\\\\.)*+\"|'(?:[^'\\\\]|\\\\.)*+'|[\\[{(]|[^\\s\"'&,;}{\\[(=:\\])]++)");
 
     /** Short words that mark a credential only as a whole key-name part (so "keystore" is safe). */
     private static final Set<String> SECRET_PARTS = Set.of("pwd", "pass", "code", "otp", "totp", "key", "pin");
@@ -82,7 +83,7 @@ final class Scrubber {
     private static final Pattern JSON_VALUE = Pattern.compile("(\"value\"\\s*+:\\s*+)\"(?:[^\"\\\\]|\\\\.)*+\"");
 
     /** Characters that end a bare secret value. */
-    private static final String BARE_SECRET_END = "\"'&,;}";
+    private static final String BARE_SECRET_END = "\"'&,;}])";
 
     private static final Pattern PART_SPLIT = Pattern.compile("[_-]+|(?<=[a-z0-9])(?=[A-Z])");
 
@@ -142,7 +143,22 @@ final class Scrubber {
                 char quote = value.charAt(0);
                 boolean quoted = quote == '"' || quote == '\'';
                 int end = m.end();
-                if (!quoted) {
+                if (quote == '[' || quote == '{' || quote == '(') {
+                    end = closingBracket(s, m.start(4));
+                    out.append(s, copied, m.start(4)).append(quote).append(REDACTED);
+                    if (end < s.length()) {
+                        out.append(s.charAt(end));
+                        end++;
+                    }
+                    copied = end;
+                    from = end;
+                    continue;
+                }
+                if (isCookieKey(m.group(2))) {
+                    // A cookie header lists several name=value pairs: redact to the end of the line.
+                    int newline = s.indexOf('\n', m.start(4));
+                    end = newline < 0 ? s.length() : newline;
+                } else if (!quoted) {
                     // A bare secret runs to the next separator, "=" included ("ab=cd", base64 padding).
                     while (end < s.length() && BARE_SECRET_END.indexOf(s.charAt(end)) < 0
                             && !Character.isWhitespace(s.charAt(end))) {
@@ -159,6 +175,39 @@ final class Scrubber {
         }
         out.append(s, copied, s.length());
         return out.toString();
+    }
+
+    /**
+     * Index of the bracket that closes the one at {@code open}, counting nesting and skipping
+     * quoted strings; the end of the text if it never closes. One forward pass.
+     */
+    private static int closingBracket(String s, int open) {
+        int depth = 0;
+        char inQuote = 0;
+        for (int i = open; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inQuote != 0) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == inQuote) {
+                    inQuote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                inQuote = c;
+            } else if (c == '[' || c == '{' || c == '(') {
+                depth++;
+            } else if (c == ']' || c == '}' || c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return s.length();
+    }
+
+    private static boolean isCookieKey(String key) {
+        return key.toLowerCase(Locale.ROOT).contains("cookie");
     }
 
     /**

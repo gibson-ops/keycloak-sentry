@@ -185,6 +185,22 @@ class HandlerAndScrubberTest {
     }
 
     @Test
+    void bracketedSecretsAreRedacted() {
+        String[] leaks = {
+            "config={bindCredential=[abc123], vendor=[ad]}", "{clientSecret=[abc123]}", "\"password\": [\"abc123\"]",
+            "password=(abc123)", "credentials={type=password, value=abc123}",
+            "Cookie: KEYCLOAK_IDENTITY=x; KEYCLOAK_SESSION=abc123",
+        };
+        for (String leak : leaks) {
+            String scrubbed = Scrubber.scrub(leak);
+            assertFalse(scrubbed.contains("abc123"), leak + " -> " + scrubbed);
+        }
+        assertEquals("config={bindCredential=[[redacted]], vendor=[ad]}",
+                Scrubber.scrub("config={bindCredential=[abc123], vendor=[ad]}"));
+        assertEquals("settings=[password=[redacted]]", Scrubber.scrub("settings=[password=abc123]"));
+    }
+
+    @Test
     void moreDiagnosticsAreKept() {
         for (String text : new String[] {"http_status_code=404", "returnCode=7", "pass-through=yes", "error id #42 in Foo#bar"}) {
             assertEquals(text, Scrubber.scrub(text));
@@ -193,7 +209,7 @@ class HandlerAndScrubberTest {
 
     @Test
     void repeatedPairsScrubInLinearTime() {
-        for (String unit : new String[] {"a=", "a=a ", "x={", "k='v' ", "password=x "}) {
+        for (String unit : new String[] {"a=", "a=a ", "x={", "k='v' ", "password=x ", "password=[", "key={[(", "x=["}) {
             String attack = unit.repeat(8192 / unit.length());
             long start = System.nanoTime();
             Scrubber.scrub(attack);
